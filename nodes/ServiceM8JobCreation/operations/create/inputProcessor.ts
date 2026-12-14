@@ -1,18 +1,23 @@
 /**
  * Input Processing Operations
- * Extracts and normalizes input parameters, classifies business/person
+ * Extracts and normalizes input parameters, classifies business/person.
+ *
+ * Validation is deliberately forgiving: anything ServiceM8 will accept is let
+ * through and tidied up, with a note in `warnings`. Only input ServiceM8 would
+ * reject (an unknown job status) stops the item, before anything is created.
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
+import { NodeOperationError } from 'n8n-workflow';
 import type { AddressParts } from '../../types';
-import { derivePhones } from '../../helpers/phoneUtils';
+import { derivePhonesLiberal } from '../../helpers/phoneUtils';
 import {
 	buildAddressString,
 	parseAddressFromInput,
 	hasAddressContent,
 } from '../../helpers/addressUtils';
 import { buildClientName, type NameFormat } from '../../helpers/clientMatcher';
-import { escapeOData } from '../../helpers/api';
+import type { DuplicateProtection } from '../../helpers/idempotency';
 
 export type AttachmentMode = 'allBinary' | 'urlList' | 'manual';
 
@@ -53,23 +58,14 @@ export interface ProcessedInput {
 
 	// Contact lookup
 	contactLookupField: 'email' | 'mobile' | 'phone' | null;
-	contactLookupFilter: string | null;
 
-	// Optional feature flags and values
+	// Category / badges / queue: raw input (uuid, name, list...) resolved later
 	enableCategory: boolean;
-	categoryDynamic: boolean;
-	categoryUuidInput: string;
-	categoryNameInput: string;
-
+	categoryInput: unknown;
 	enableBadges: boolean;
-	badgesDynamic: boolean;
-	badgeUuidsInput: string[];
-	badgeNamesInput: string;
-
+	badgesInput: unknown;
 	enableQueue: boolean;
-	queueDynamic: boolean;
-	queueUuidInput: string;
-	queueNameInput: string;
+	queueInput: unknown;
 
 	enableNotifications: boolean;
 	notificationRecipientsInput: any;
@@ -85,6 +81,91 @@ export interface ProcessedInput {
 	// Additional options
 	nameFormat: NameFormat;
 	returnHeaders: boolean;
+	duplicateProtection: DuplicateProtection;
+	idempotencyKey: string;
+
+	/** Things the node tidied up or ignored. */
+	warnings: string[];
+	/** The values that identify this request, used for duplicate protection. */
+	fingerprintSource: Record<string, unknown>;
+}
+
+const JOB_STATUSES: Record<string, string> = {
+	quote: 'Quote',
+	quotes: 'Quote',
+	estimate: 'Quote',
+	lead: 'Quote',
+	workorder: 'Work Order',
+	wo: 'Work Order',
+	job: 'Work Order',
+	completed: 'Completed',
+	complete: 'Completed',
+	done: 'Completed',
+	unsuccessful: 'Unsuccessful',
+	lost: 'Unsuccessful',
+	cancelled: 'Unsuccessful',
+	canceled: 'Unsuccessful',
+};
+
+/**
+ * Map any reasonable spelling of a job status to the exact value ServiceM8
+ * accepts (it is case-sensitive). Returns null for unknown values.
+ */
+export function normalizeJobStatus(value: unknown): string | null {
+	const key = String(value ?? '').toLowerCase().replace(/[^a-z]/g, '');
+	if (!key) return 'Quote';
+	return JOB_STATUSES[key] ?? null;
+}
+
+const EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]{2,}$/;
+
+/**
+ * Pull a usable email address out of messy input: "Jane <jane@x.com>",
+ * "mailto:jane@x.com", "JANE@X.COM ", "a@x.com, b@y.com".
+ */
+export function normalizeEmail(raw: unknown): { email: string; warning?: string } {
+	const text = String(raw ?? '').trim();
+	if (!text) return { email: '' };
+
+	const candidates = text
+		.replace(/mailto:/gi, '')
+		.split(/[\s,;<>()"']+/)
+		.map((t) => t.trim().replace(/\.$/, '').toLowerCase())
+		.filter(Boolean);
+	const valid = candidates.filter((c) => EMAIL_RE.test(c));
+
+	if (valid.length === 0) {
+		return { email: '', warning: `Email "${text}" is not a valid email address and was ignored` };
+	}
+	if (valid.length > 1) {
+		return { email: valid[0], warning: `Several emails supplied; used "${valid[0]}"` };
+	}
+	return { email: valid[0] };
+}
+
+/** ServiceM8 rejects a job description over 65,535 bytes. */
+export const MAX_DESCRIPTION_BYTES = 65535;
+
+/**
+ * Trim text to fit a byte limit without cutting a multi-byte character in half.
+ */
+export function truncateUtf8(text: string, maxBytes: number, suffix = '\n…[trimmed to fit ServiceM8]'): string {
+	if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+	const budget = maxBytes - Buffer.byteLength(suffix, 'utf8');
+	let out = '';
+	let used = 0;
+	for (const ch of text) {
+		const size = Buffer.byteLength(ch, 'utf8');
+		if (used + size > budget) break;
+		out += ch;
+		used += size;
+	}
+	return out + suffix;
+}
+
+function str(value: unknown): string {
+	if (value === undefined || value === null) return '';
+	return String(value).replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -94,108 +175,143 @@ export function processInput(
 	context: IExecuteFunctions,
 	itemIndex: number,
 ): ProcessedInput {
-	// ========== EXTRACT BASIC PARAMETERS ==========
-	const firstName = context.getNodeParameter('firstName', itemIndex, '') as string;
-	const lastName = context.getNodeParameter('lastName', itemIndex, '') as string;
-	const email = (context.getNodeParameter('email', itemIndex, '') as string).trim().toLowerCase();
-	const inputPhone = context.getNodeParameter('phone', itemIndex, '') as string;
-	const inputMobile = context.getNodeParameter('mobile', itemIndex, '') as string;
-	const businessName = context.getNodeParameter('businessName', itemIndex, '') as string;
-	const clientAddressInput = context.getNodeParameter('clientAddress', itemIndex, {}) as any;
-	const jobAddressSameAsClient = context.getNodeParameter('jobAddressSameAsClient', itemIndex, true) as boolean;
-	const jobAddressInput = context.getNodeParameter('jobAddress', itemIndex, {}) as any;
-	const jobDetails = context.getNodeParameter('jobDetails', itemIndex, '') as string;
-	const jobStatus = context.getNodeParameter('jobStatus', itemIndex, 'Quote') as string;
+	const warnings: string[] = [];
+	const get = <T>(name: string, fallback: T): T =>
+		context.getNodeParameter(name, itemIndex, fallback) as T;
+
+	// ========== BASIC PARAMETERS ==========
+	let firstName = str(get('firstName', ''));
+	let lastName = str(get('lastName', ''));
+	const rawEmail = get<unknown>('email', '');
+	const inputPhone = str(get('phone', ''));
+	const inputMobile = str(get('mobile', ''));
+	const businessName = str(get('businessName', ''));
+	const clientAddressInput = get<any>('clientAddress', {});
+	const jobAddressSameAsClient = get('jobAddressSameAsClient', true);
+	const jobAddressInput = get<any>('jobAddress', {});
+	const rawJobDetails = String(get<unknown>('jobDetails', '') ?? '').trim();
+	const jobDetails = truncateUtf8(rawJobDetails, MAX_DESCRIPTION_BYTES);
+	if (jobDetails !== rawJobDetails) {
+		warnings.push(
+			`Job Details was ${Buffer.byteLength(rawJobDetails, 'utf8')} bytes; trimmed to ServiceM8's ${MAX_DESCRIPTION_BYTES}-byte limit`,
+		);
+	}
+	const rawStatus = get<unknown>('jobStatus', 'Quote');
 
 	// ========== OPTIONAL FEATURES ==========
-	const enableCategory = context.getNodeParameter('enableCategory', itemIndex, false) as boolean;
-	const categoryDynamic = enableCategory
-		? (context.getNodeParameter('categoryDynamic', itemIndex, false) as boolean)
-		: false;
-	const categoryUuidInput = enableCategory && !categoryDynamic
-		? (context.getNodeParameter('category', itemIndex, '') as string)
-		: '';
-	const categoryNameInput = enableCategory && categoryDynamic
-		? (context.getNodeParameter('categoryName', itemIndex, '') as string)
+	const enableCategory = get('enableCategory', false);
+	const categoryDynamic = enableCategory ? get('categoryDynamic', false) : false;
+	const categoryInput: unknown = enableCategory
+		? categoryDynamic
+			? get<unknown>('categoryName', '')
+			: get<unknown>('category', '')
 		: '';
 
-	const enableBadges = context.getNodeParameter('enableBadges', itemIndex, false) as boolean;
-	const badgesDynamic = enableBadges
-		? (context.getNodeParameter('badgesDynamic', itemIndex, false) as boolean)
-		: false;
-	const badgeUuidsInput = enableBadges && !badgesDynamic
-		? (context.getNodeParameter('badges', itemIndex, []) as string[])
+	const enableBadges = get('enableBadges', false);
+	const badgesDynamic = enableBadges ? get('badgesDynamic', false) : false;
+	const badgesInput: unknown = enableBadges
+		? badgesDynamic
+			? get<unknown>('badgeNames', '')
+			: get<unknown>('badges', [])
 		: [];
-	const badgeNamesInput = enableBadges && badgesDynamic
-		? (context.getNodeParameter('badgeNames', itemIndex, '') as string)
+
+	const enableQueue = get('enableQueue', false);
+	const queueDynamic = enableQueue ? get('queueDynamic', false) : false;
+	const queueInput: unknown = enableQueue
+		? queueDynamic
+			? get<unknown>('queueName', '')
+			: get<unknown>('queue', '')
 		: '';
 
-	const enableQueue = context.getNodeParameter('enableQueue', itemIndex, false) as boolean;
-	const queueDynamic = enableQueue
-		? (context.getNodeParameter('queueDynamic', itemIndex, false) as boolean)
-		: false;
-	const queueUuidInput = enableQueue && !queueDynamic
-		? (context.getNodeParameter('queue', itemIndex, '') as string)
-		: '';
-	const queueNameInput = enableQueue && queueDynamic
-		? (context.getNodeParameter('queueName', itemIndex, '') as string)
-		: '';
+	const enableNotifications = get('enableNotifications', false);
+	const notificationRecipientsInput = enableNotifications ? get<any>('notificationRecipients', {}) : {};
 
-	const enableNotifications = context.getNodeParameter('enableNotifications', itemIndex, false) as boolean;
-	const notificationRecipientsInput = context.getNodeParameter('notificationRecipients', itemIndex, {}) as any;
+	const enableAttachments = get('enableAttachments', false);
+	const attachmentMode = enableAttachments ? get<AttachmentMode>('attachmentMode', 'allBinary') : 'allBinary';
+	const attachmentUrlList =
+		enableAttachments && attachmentMode === 'urlList' ? get<any>('attachmentUrlList', '') : '';
+	const attachmentsInput =
+		enableAttachments && attachmentMode === 'manual'
+			? get<{ attachment?: AttachmentInputParams[] }>('attachments', {})
+			: {};
 
-	const enableAttachments = context.getNodeParameter('enableAttachments', itemIndex, false) as boolean;
-	const attachmentMode = enableAttachments
-		? (context.getNodeParameter('attachmentMode', itemIndex, 'allBinary') as AttachmentMode)
-		: 'allBinary';
-	const attachmentUrlList = enableAttachments && attachmentMode === 'urlList'
-		? (context.getNodeParameter('attachmentUrlList', itemIndex, '') as string)
-		: '';
-	const attachmentsInput = enableAttachments && attachmentMode === 'manual'
-		? (context.getNodeParameter('attachments', itemIndex, {}) as { attachment?: AttachmentInputParams[] })
-		: {};
-
-	const enableCustomNote = context.getNodeParameter('enableCustomNote', itemIndex, false) as boolean;
-	const customNoteContent = enableCustomNote
-		? (context.getNodeParameter('customNoteContent', itemIndex, '') as string)
-		: '';
+	const enableCustomNote = get('enableCustomNote', false);
+	const customNoteContent = enableCustomNote ? String(get<unknown>('customNoteContent', '') ?? '') : '';
 
 	// ========== ADDITIONAL OPTIONS ==========
-	const additionalOptions = context.getNodeParameter('additionalOptions', itemIndex, {}) as {
+	const additionalOptions = get<{
 		nameFormat?: NameFormat;
 		returnHeaders?: boolean;
-	};
+		duplicateProtection?: DuplicateProtection;
+		idempotencyKey?: string;
+	}>('additionalOptions', {});
 	const nameFormat = additionalOptions.nameFormat ?? 'firstLast';
 	const returnHeaders = additionalOptions.returnHeaders ?? false;
+	const idempotencyKey = str(additionalOptions.idempotencyKey);
+	const duplicateProtection: DuplicateProtection =
+		additionalOptions.duplicateProtection ?? (idempotencyKey ? 'custom' : 'input');
 
-	// ========== VALIDATE REQUIRED FIELDS ==========
-	// First name is required (unless business name is provided)
-	const trimmedFirstName = firstName.trim();
-	const trimmedBusinessName = businessName.trim();
-
-	if (!trimmedFirstName && !trimmedBusinessName) {
-		throw new Error('First Name is required (or provide a Business Name for business clients)');
+	// ========== JOB STATUS ==========
+	const jobStatus = normalizeJobStatus(rawStatus);
+	if (!jobStatus) {
+		throw new NodeOperationError(
+			context.getNode(),
+			`Job Status "${String(rawStatus)}" is not a ServiceM8 status`,
+			{
+				itemIndex,
+				description:
+					'Use one of: Quote, Work Order, Completed, Unsuccessful (any case). Nothing was created in ServiceM8.',
+			},
+		);
+	}
+	if (str(rawStatus) && str(rawStatus) !== jobStatus) {
+		warnings.push(`Job Status "${str(rawStatus)}" interpreted as "${jobStatus}"`);
 	}
 
-	// At least one contact method is required for deduplication
-	const hasContactMethod = email.trim() || inputPhone.trim() || inputMobile.trim();
-	if (!hasContactMethod) {
-		throw new Error('At least one contact method is required (Email, Phone, or Mobile) for contact deduplication');
+	// ========== EMAIL ==========
+	const { email, warning: emailWarning } = normalizeEmail(rawEmail);
+	if (emailWarning) warnings.push(emailWarning);
+
+	// ========== PHONES ==========
+	const phones = derivePhonesLiberal(inputPhone, inputMobile);
+	warnings.push(...phones.warnings);
+	const { mobile, phone } = phones;
+
+	// ========== NAMES ==========
+	if (!firstName && !lastName && !businessName) {
+		const fallback =
+			(email && email.split('@')[0].replace(/[._-]+/g, ' ').trim()) || mobile || phone || 'Unknown Customer';
+		firstName = fallback;
+		warnings.push(`No name supplied; used "${fallback}" as the contact name`);
+	}
+	if (!email && !mobile && !phone) {
+		warnings.push(
+			'No usable email, mobile or phone, so the contact could not be matched to an existing one',
+		);
 	}
 
-	// ========== NORMALIZE PHONES ==========
-	const { mobile, phone } = derivePhones(inputPhone, inputMobile);
+	// ServiceM8 stores job, client and contact text as Latin characters only:
+	// Chinese, Arabic, emoji etc. become "?". (Notes keep them.)
+	const unsupported = [firstName, lastName, businessName, rawJobDetails]
+		.join(' ')
+		.match(/[^\u0000-\u024F\u1E00-\u1EFF\u2000-\u206F\u20A0-\u20CF\u2100-\u214F]/gu);
+	if (unsupported) {
+		warnings.push(
+			`ServiceM8 cannot store some characters (${[...new Set(unsupported)].slice(0, 5).join(' ')}); they will show as "?" in the client, contact or job description`,
+		);
+	}
 
-	// ========== PROCESS ADDRESSES ==========
+	// ========== ADDRESSES ==========
 	const clientAddressParts = parseAddressFromInput(clientAddressInput);
 	const clientAddress = buildAddressString(clientAddressParts);
 
 	let jobAddressParts = clientAddressParts;
 	let jobAddress = clientAddress;
 	if (!jobAddressSameAsClient) {
-		jobAddressParts = parseAddressFromInput(jobAddressInput);
-		if (hasAddressContent(jobAddressParts)) {
-			jobAddress = buildAddressString(jobAddressParts);
+		const parsedJobAddress = parseAddressFromInput(jobAddressInput);
+		if (hasAddressContent(parsedJobAddress)) {
+			jobAddressParts = parsedJobAddress;
+			jobAddress = buildAddressString(parsedJobAddress);
 		}
 	}
 
@@ -210,81 +326,64 @@ export function processInput(
 	const kind = isBusiness ? 'business' : 'person';
 	const isIndividual = isBusiness ? 0 : 1;
 
-	// ========== DETERMINE CONTACT LOOKUP ==========
-	let contactLookupField: 'email' | 'mobile' | 'phone' | null = null;
-	let contactLookupFilter: string | null = null;
+	const contactLookupField: ProcessedInput['contactLookupField'] = email
+		? 'email'
+		: mobile
+		? 'mobile'
+		: phone
+		? 'phone'
+		: null;
 
-	if (email) {
-		contactLookupField = 'email';
-		contactLookupFilter = `active eq 1 and email eq '${escapeOData(email)}'`;
-	} else if (mobile) {
-		contactLookupField = 'mobile';
-		contactLookupFilter = `active eq 1 and mobile eq '${escapeOData(mobile)}'`;
-	} else if (phone) {
-		contactLookupField = 'phone';
-		contactLookupFilter = `active eq 1 and phone eq '${escapeOData(phone)}'`;
-	}
+	const fingerprintSource = {
+		firstName,
+		lastName,
+		businessName,
+		email,
+		mobile,
+		phone,
+		clientAddress,
+		jobAddress,
+		jobDetails,
+		jobStatus,
+	};
 
 	return {
-		// Contact info
 		firstName,
 		lastName,
 		email,
 		phone,
 		mobile,
-
-		// Business info
 		businessName,
-
-		// Classification
 		clientName,
 		isBusiness,
 		kind,
 		isIndividual,
-
-		// Addresses
 		clientAddressParts,
 		clientAddress,
 		jobAddressParts,
 		jobAddress,
-
-		// Job info
 		jobDetails,
 		jobStatus,
-
-		// Contact lookup
 		contactLookupField,
-		contactLookupFilter,
-
-		// Optional features
 		enableCategory,
-		categoryDynamic,
-		categoryUuidInput,
-		categoryNameInput,
-
+		categoryInput,
 		enableBadges,
-		badgesDynamic,
-		badgeUuidsInput,
-		badgeNamesInput,
-
+		badgesInput,
 		enableQueue,
-		queueDynamic,
-		queueUuidInput,
-		queueNameInput,
-
+		queueInput,
 		enableNotifications,
 		notificationRecipientsInput,
-
 		enableAttachments,
 		attachmentMode,
 		attachmentUrlList,
 		attachmentsInput,
-
 		enableCustomNote,
 		customNoteContent,
-
-		// Additional options
 		nameFormat,
 		returnHeaders,
+		duplicateProtection,
+		idempotencyKey,
+		warnings,
+		fingerprintSource,
 	};
 }

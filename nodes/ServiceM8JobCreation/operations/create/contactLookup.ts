@@ -1,11 +1,16 @@
 /**
  * Contact Lookup Operations
- * Find existing contact by email/mobile/phone
+ * Find existing contacts by email / mobile / phone.
+ *
+ * ServiceM8 stores phone numbers exactly as typed ("0412345678", "+61412345678",
+ * "0412 345 678"...) and OData `eq` only matches exact strings, so contacts are
+ * fetched once per run and compared on normalised keys instead.
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
 import type { ServiceM8Contact } from '../../types';
-import { serviceM8Request, parseArrayResponse, escapeOData } from '../../helpers/api';
+import { getAllContacts } from '../../helpers/runCache';
+import { phoneMatchKey } from '../../helpers/phoneUtils';
 
 export interface ContactLookupResult {
 	existingContact: ServiceM8Contact | null;
@@ -19,95 +24,74 @@ export interface ContactIdentifiers {
 	phone: string | null;
 }
 
-/**
- * Look up existing contacts by ANY of email/mobile/phone (OR query).
- * Filters results client-side with case-insensitive comparisons because
- * ServiceM8 OData `eq` is not reliably case-insensitive on string fields.
- */
-export async function lookupContact(
-	context: IExecuteFunctions,
+const MIN_PHONE_KEY_LENGTH = 8;
+
+function keysOf(contact: ServiceM8Contact): { email: string; phones: string[] } {
+	return {
+		email: (contact.email || '').trim().toLowerCase(),
+		phones: [contact.mobile, contact.phone]
+			.map((p) => phoneMatchKey(p))
+			.filter((k) => k.length >= MIN_PHONE_KEY_LENGTH),
+	};
+}
+
+export function matchContacts(
+	contacts: ServiceM8Contact[],
 	identifiers: ContactIdentifiers,
-): Promise<ContactLookupResult> {
-	const email = identifiers.email ? identifiers.email.trim().toLowerCase() : null;
-	const mobile = identifiers.mobile ? identifiers.mobile.trim() : null;
-	const phone = identifiers.phone ? identifiers.phone.trim() : null;
+): ContactLookupResult {
+	const email = identifiers.email ? identifiers.email.trim().toLowerCase() : '';
+	const mobileKey = phoneMatchKey(identifiers.mobile);
+	const phoneKey = phoneMatchKey(identifiers.phone);
+	const usableMobile = mobileKey.length >= MIN_PHONE_KEY_LENGTH ? mobileKey : '';
+	const usablePhone = phoneKey.length >= MIN_PHONE_KEY_LENGTH ? phoneKey : '';
 
-	// ServiceM8 OData does not reliably support `or` in filters, so we issue one
-	// request per provided identifier and merge results client-side.
-	const queries: Array<{ field: 'email' | 'mobile' | 'phone'; value: string }> = [];
-	if (email) queries.push({ field: 'email', value: email });
-	if (mobile) queries.push({ field: 'mobile', value: mobile });
-	if (phone) queries.push({ field: 'phone', value: phone });
+	const byEmail: ServiceM8Contact[] = [];
+	const byMobile: ServiceM8Contact[] = [];
+	const byPhone: ServiceM8Contact[] = [];
 
-	if (queries.length === 0) {
-		return { existingContact: null, allMatchingContacts: [], foundByField: null };
+	for (const c of contacts) {
+		if (c.active !== undefined && Number(c.active) !== 1) continue;
+		const k = keysOf(c);
+		if (email && k.email === email) byEmail.push(c);
+		else if (usableMobile && k.phones.includes(usableMobile)) byMobile.push(c);
+		else if (usablePhone && k.phones.includes(usablePhone)) byPhone.push(c);
 	}
 
-	const raw: ServiceM8Contact[] = [];
-	for (const q of queries) {
-		const response = await serviceM8Request(context, {
-			method: 'GET',
-			endpoint: '/api_1.0/companycontact.json',
-			query: { $filter: `active eq 1 and ${q.field} eq '${escapeOData(q.value)}'` },
-		});
-		raw.push(...parseArrayResponse<ServiceM8Contact>(response));
-	}
-
-	// Client-side case-insensitive filter + dedupe by uuid
-	const seen = new Set<string>();
-	const contacts: ServiceM8Contact[] = [];
-	for (const c of raw) {
-		const cEmail = (c.email || '').trim().toLowerCase();
-		const cMobile = (c.mobile || '').trim();
-		const cPhone = (c.phone || '').trim();
-		const matches =
-			(!!email && cEmail === email) ||
-			(!!mobile && cMobile === mobile) ||
-			(!!phone && cPhone === phone);
-		if (!matches) continue;
-		if (c.uuid && seen.has(c.uuid)) continue;
-		if (c.uuid) seen.add(c.uuid);
-		contacts.push(c);
-	}
-
-	let foundByField: 'email' | 'mobile' | 'phone' | null = null;
-	if (contacts.length > 0) {
-		const first = contacts[0];
-		const fEmail = (first.email || '').trim().toLowerCase();
-		const fMobile = (first.mobile || '').trim();
-		if (email && fEmail === email) foundByField = 'email';
-		else if (mobile && fMobile === mobile) foundByField = 'mobile';
-		else foundByField = 'phone';
-	}
+	const all = [...byEmail, ...byMobile, ...byPhone];
+	const foundByField = byEmail.length ? 'email' : byMobile.length ? 'mobile' : byPhone.length ? 'phone' : null;
 
 	return {
-		existingContact: contacts.length > 0 ? contacts[0] : null,
-		allMatchingContacts: contacts,
+		existingContact: all[0] ?? null,
+		allMatchingContacts: all,
 		foundByField,
 	};
 }
 
 /**
- * Check if a contact already exists on a specific client
+ * Look up existing contacts by ANY of email/mobile/phone.
+ */
+export async function lookupContact(
+	context: IExecuteFunctions,
+	identifiers: ContactIdentifiers,
+): Promise<ContactLookupResult> {
+	if (!identifiers.email && !identifiers.mobile && !identifiers.phone) {
+		return { existingContact: null, allMatchingContacts: [], foundByField: null };
+	}
+	const contacts = await getAllContacts(context);
+	return matchContacts(contacts, identifiers);
+}
+
+/**
+ * Check if a contact with any of the given identifiers already exists on a client.
  */
 export async function checkContactExistsOnClient(
 	context: IExecuteFunctions,
 	clientUuid: string,
-	contactLookupField: 'email' | 'mobile' | 'phone' | null,
-	identifier: string,
-): Promise<boolean> {
-	if (!contactLookupField || !identifier) {
-		return false;
+	identifiers: ContactIdentifiers,
+): Promise<ServiceM8Contact | null> {
+	if (!identifiers.email && !identifiers.mobile && !identifiers.phone) {
+		return null;
 	}
-
-	const dupeFilter = `active eq 1 and company_uuid eq '${clientUuid}' and ${contactLookupField} eq '${escapeOData(identifier)}'`;
-
-	const dupeResponse = await serviceM8Request(context, {
-		method: 'GET',
-		endpoint: '/api_1.0/companycontact.json',
-		query: { $filter: dupeFilter },
-	});
-
-	const dupeContacts = parseArrayResponse<ServiceM8Contact>(dupeResponse);
-	return dupeContacts.length > 0;
+	const contacts = (await getAllContacts(context)).filter((c) => c.company_uuid === clientUuid);
+	return matchContacts(contacts, identifiers).existingContact;
 }

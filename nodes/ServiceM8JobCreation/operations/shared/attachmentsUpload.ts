@@ -1,7 +1,8 @@
 /**
  * Attachment Upload Operations
  * Two-step attachment upload process for ServiceM8
- * Step 1: Create attachment metadata record
+ * Step 1: Create attachment metadata record (with a pre-derived uuid, so a retry
+ *         updates the same record instead of adding a second copy)
  * Step 2: Upload binary file content
  *
  * Supports three modes:
@@ -11,11 +12,8 @@
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
-import {
-	serviceM8Request,
-	extractUuidFromResponse,
-	uploadAttachmentBinary,
-} from '../../helpers/api';
+import { upsertRecord, uploadAttachmentBinary } from '../../helpers/api';
+import { toTokens } from '../../helpers/references';
 
 export type AttachmentMode = 'allBinary' | 'urlList' | 'manual';
 
@@ -34,6 +32,7 @@ export interface AttachmentUploadResult {
 
 export interface AttachmentsResult {
 	attachmentsUploaded: string[];
+	/** "<source>: <reason>" for each attachment that failed. */
 	attachmentsFailed: string[];
 	attachmentUuids: string[];
 }
@@ -41,203 +40,157 @@ export interface AttachmentsResult {
 export interface AttachmentsConfig {
 	enableAttachments: boolean;
 	attachmentMode: AttachmentMode;
-	attachmentUrlList: string;
+	attachmentUrlList: unknown;
 	attachmentsInput: { attachment?: AttachmentInput[] };
 }
 
-/**
- * Get file extension from filename or mime type
- */
-function getFileExtension(fileName: string, mimeType?: string): string {
-	// Try to get extension from filename
-	const parts = fileName.split('.');
-	if (parts.length > 1) {
-		return '.' + parts.pop()!.toLowerCase();
-	}
+/** Gives each attachment a stable uuid, e.g. scope.uuid('attachment:0'). */
+export type AttachmentUuidFactory = (key: string) => string;
 
-	// Fall back to mime type mapping
-	if (mimeType) {
-		const mimeToExt: Record<string, string> = {
-			'application/pdf': '.pdf',
-			'image/jpeg': '.jpg',
-			'image/png': '.png',
-			'image/gif': '.gif',
-			'image/webp': '.webp',
-			'application/msword': '.doc',
-			'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-			'application/vnd.ms-excel': '.xls',
-			'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-			'text/plain': '.txt',
-			'text/csv': '.csv',
-		};
-		if (mimeToExt[mimeType]) {
-			return mimeToExt[mimeType];
-		}
-	}
+const MIME_TO_EXT: Record<string, string> = {
+	'application/pdf': '.pdf',
+	'image/jpeg': '.jpg',
+	'image/jpg': '.jpg',
+	'image/png': '.png',
+	'image/gif': '.gif',
+	'image/webp': '.webp',
+	'image/heic': '.heic',
+	'image/heif': '.heif',
+	'image/bmp': '.bmp',
+	'image/tiff': '.tif',
+	'application/msword': '.doc',
+	'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+	'application/vnd.ms-excel': '.xls',
+	'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+	'text/plain': '.txt',
+	'text/csv': '.csv',
+	'video/mp4': '.mp4',
+	'video/quicktime': '.mov',
+	'application/zip': '.zip',
+};
 
-	return '.bin';
+const EXT_TO_MIME: Record<string, string> = Object.fromEntries(
+	Object.entries(MIME_TO_EXT).map(([mime, ext]) => [ext, mime]),
+);
+
+function extensionOf(fileName: string): string {
+	const match = /\.([a-z0-9]{1,8})$/i.exec(fileName);
+	return match ? '.' + match[1].toLowerCase() : '';
 }
 
-/**
- * Upload a single binary property to a job
- */
+function getFileExtension(fileName: string, mimeType?: string): string {
+	const ext = extensionOf(fileName);
+	if (ext) return ext;
+	const base = (mimeType || '').split(';')[0].trim().toLowerCase();
+	return MIME_TO_EXT[base] ?? '.bin';
+}
+
+function guessMime(fileName: string, declared?: string): string {
+	const base = (declared || '').split(';')[0].trim().toLowerCase();
+	if (base && base !== 'application/octet-stream') return base;
+	return EXT_TO_MIME[extensionOf(fileName)] ?? 'application/octet-stream';
+}
+
+function withExtension(fileName: string, mimeType: string): string {
+	return extensionOf(fileName) ? fileName : fileName + getFileExtension(fileName, mimeType);
+}
+
+async function createAndUpload(
+	context: IExecuteFunctions,
+	jobUuid: string,
+	attachmentUuid: string,
+	buffer: Buffer,
+	fileName: string,
+	mimeType: string,
+): Promise<AttachmentUploadResult> {
+	if (buffer.length === 0) {
+		throw new Error('file is empty');
+	}
+	const uuid = await upsertRecord(context, 'attachment', attachmentUuid, {
+		related_object: 'job',
+		related_object_uuid: jobUuid,
+		attachment_name: fileName,
+		file_type: getFileExtension(fileName, mimeType),
+		active: 1,
+	});
+	await uploadAttachmentBinary(context, uuid, buffer, fileName, mimeType);
+	return { uuid, fileName };
+}
+
 async function uploadBinaryProperty(
 	context: IExecuteFunctions,
 	itemIndex: number,
 	jobUuid: string,
 	binaryPropertyName: string,
+	attachmentUuid: string,
+	overrideFileName?: string,
 ): Promise<AttachmentUploadResult> {
 	const binaryData = context.helpers.assertBinaryData(itemIndex, binaryPropertyName);
 	const buffer = await context.helpers.getBinaryDataBuffer(itemIndex, binaryPropertyName);
-
-	let fileName = binaryData.fileName || `${binaryPropertyName}_${Date.now()}`;
-	const mimeType = binaryData.mimeType || 'application/octet-stream';
-	const fileType = getFileExtension(fileName, mimeType);
-
-	// Ensure filename has extension
-	if (!fileName.includes('.')) {
-		fileName = fileName + fileType;
-	}
-
-	// Step 1: Create attachment metadata record
-	const metadataResponse = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/Attachment.json',
-		body: {
-			related_object: 'job',
-			related_object_uuid: jobUuid,
-			attachment_name: fileName,
-			file_type: fileType,
-			active: 1,
-		},
-		returnFullResponse: true,
-	});
-
-	const attachmentUuid = extractUuidFromResponse(metadataResponse);
-	if (!attachmentUuid) {
-		throw new Error(`Failed to create attachment metadata for ${fileName}`);
-	}
-
-	// Step 2: Upload binary file content
-	await uploadAttachmentBinary(context, attachmentUuid, buffer, fileName, mimeType);
-
-	return {
-		uuid: attachmentUuid,
-		fileName,
-	};
+	const mimeType = guessMime(binaryData.fileName || '', binaryData.mimeType);
+	const fileName = withExtension(
+		overrideFileName || binaryData.fileName || binaryPropertyName,
+		mimeType,
+	);
+	return createAndUpload(context, jobUuid, attachmentUuid, buffer, fileName, mimeType);
 }
 
-/**
- * Upload a file from URL to a job
- */
+function fileNameFromUrl(fileUrl: string): string {
+	try {
+		const last = new URL(fileUrl).pathname.split('/').filter(Boolean).pop() || '';
+		return decodeURIComponent(last);
+	} catch {
+		return '';
+	}
+}
+
+function fileNameFromDisposition(header: unknown): string {
+	if (typeof header !== 'string') return '';
+	const star = /filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i.exec(header);
+	if (star) {
+		try {
+			return decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''));
+		} catch {
+			// ignore
+		}
+	}
+	const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+	return plain ? plain[1].trim() : '';
+}
+
 async function uploadFromUrl(
 	context: IExecuteFunctions,
 	jobUuid: string,
 	fileUrl: string,
+	attachmentUuid: string,
 	customFileName?: string,
 ): Promise<AttachmentUploadResult> {
-	// Download file from URL
-	const response = await context.helpers.httpRequest({
+	const response = (await context.helpers.httpRequest({
 		method: 'GET',
 		url: fileUrl,
 		encoding: 'arraybuffer',
-	});
-	const buffer = Buffer.from(response as ArrayBuffer);
-
-	// Extract filename from URL or use provided
-	let fileName: string;
-	if (customFileName) {
-		fileName = customFileName;
-	} else {
-		const urlPath = new URL(fileUrl).pathname;
-		fileName = urlPath.split('/').pop() || `download_${Date.now()}`;
-	}
-
-	const mimeType = 'application/octet-stream';
-	const fileType = getFileExtension(fileName, mimeType);
-
-	// Ensure filename has extension
-	if (!fileName.includes('.')) {
-		fileName = fileName + fileType;
-	}
-
-	// Step 1: Create attachment metadata record
-	const metadataResponse = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/Attachment.json',
-		body: {
-			related_object: 'job',
-			related_object_uuid: jobUuid,
-			attachment_name: fileName,
-			file_type: fileType,
-			active: 1,
-		},
 		returnFullResponse: true,
-	});
+	})) as { body: ArrayBuffer | Buffer; headers: Record<string, string> };
 
-	const attachmentUuid = extractUuidFromResponse(metadataResponse);
-	if (!attachmentUuid) {
-		throw new Error(`Failed to create attachment metadata for ${fileName}`);
-	}
+	const buffer = Buffer.isBuffer(response.body) ? response.body : Buffer.from(response.body);
+	const baseName =
+		customFileName ||
+		fileNameFromDisposition(response.headers?.['content-disposition']) ||
+		fileNameFromUrl(fileUrl) ||
+		'download';
+	const mimeType = guessMime(baseName, response.headers?.['content-type']);
+	const fileName = withExtension(baseName, mimeType);
 
-	// Step 2: Upload binary file content
-	await uploadAttachmentBinary(context, attachmentUuid, buffer, fileName, mimeType);
-
-	return {
-		uuid: attachmentUuid,
-		fileName,
-	};
+	return createAndUpload(context, jobUuid, attachmentUuid, buffer, fileName, mimeType);
 }
 
-/**
- * Upload a single attachment to a job (manual mode)
- */
-async function uploadManualAttachment(
-	context: IExecuteFunctions,
-	itemIndex: number,
-	jobUuid: string,
-	attachment: AttachmentInput,
-): Promise<AttachmentUploadResult> {
-	if (attachment.sourceType === 'binary') {
-		return uploadBinaryProperty(context, itemIndex, jobUuid, attachment.binaryPropertyName || 'data');
-	} else {
-		return uploadFromUrl(context, jobUuid, attachment.fileUrl!, attachment.fileName);
-	}
+function getAllBinaryPropertyNames(context: IExecuteFunctions, itemIndex: number): string[] {
+	const item = context.getInputData()[itemIndex];
+	return item?.binary ? Object.keys(item.binary) : [];
 }
 
-/**
- * Parse URL list - handles both comma-separated string and array
- */
-function parseUrlList(urlListInput: string | string[]): string[] {
-	if (Array.isArray(urlListInput)) {
-		return urlListInput.map(u => u.trim()).filter(u => u);
-	}
-
-	if (typeof urlListInput === 'string' && urlListInput.trim()) {
-		return urlListInput
-			.split(',')
-			.map(u => u.trim())
-			.filter(u => u);
-	}
-
-	return [];
-}
-
-/**
- * Get all binary property names from an item
- */
-function getAllBinaryPropertyNames(
-	context: IExecuteFunctions,
-	itemIndex: number,
-): string[] {
-	const items = context.getInputData();
-	const item = items[itemIndex];
-
-	if (!item.binary) {
-		return [];
-	}
-
-	return Object.keys(item.binary);
+function reason(error: unknown): string {
+	return ((error as Error)?.message || String(error)).replace(/\s+/g, ' ').slice(0, 300);
 }
 
 /**
@@ -248,6 +201,7 @@ export async function uploadAttachments(
 	itemIndex: number,
 	jobUuid: string,
 	config: AttachmentsConfig,
+	uuidFor: AttachmentUuidFactory,
 ): Promise<AttachmentsResult> {
 	const uploaded: string[] = [];
 	const failed: string[] = [];
@@ -257,69 +211,53 @@ export async function uploadAttachments(
 		return { attachmentsUploaded: uploaded, attachmentsFailed: failed, attachmentUuids: uuids };
 	}
 
+	const tasks: Array<{ label: string; run: () => Promise<AttachmentUploadResult> }> = [];
 	const mode = config.attachmentMode || 'allBinary';
 
 	if (mode === 'allBinary') {
-		// Upload all binary properties from the item
-		const binaryPropertyNames = getAllBinaryPropertyNames(context, itemIndex);
-
-		if (binaryPropertyNames.length === 0) {
-			return { attachmentsUploaded: uploaded, attachmentsFailed: failed, attachmentUuids: uuids };
-		}
-
-		for (const propertyName of binaryPropertyNames) {
-			try {
-				const result = await uploadBinaryProperty(context, itemIndex, jobUuid, propertyName);
-				uploaded.push(result.fileName);
-				uuids.push(result.uuid);
-			} catch (error) {
-				failed.push(propertyName);
-			}
+		for (const prop of getAllBinaryPropertyNames(context, itemIndex)) {
+			tasks.push({
+				label: prop,
+				run: () => uploadBinaryProperty(context, itemIndex, jobUuid, prop, uuidFor(`attachment:binary:${prop}`)),
+			});
 		}
 	} else if (mode === 'urlList') {
-		// Download and upload from URL list
-		const urls = parseUrlList(config.attachmentUrlList);
-
-		if (urls.length === 0) {
-			return { attachmentsUploaded: uploaded, attachmentsFailed: failed, attachmentUuids: uuids };
-		}
-
-		for (const url of urls) {
-			try {
-				const result = await uploadFromUrl(context, jobUuid, url);
-				uploaded.push(result.fileName);
-				uuids.push(result.uuid);
-			} catch (error) {
-				failed.push(url);
-			}
-		}
+		toTokens(config.attachmentUrlList).forEach((url, i) => {
+			tasks.push({
+				label: url,
+				run: () => uploadFromUrl(context, jobUuid, url, uuidFor(`attachment:url:${i}:${url}`)),
+			});
+		});
 	} else {
-		// Manual mode - use the fixed collection
-		const attachments = config.attachmentsInput.attachment || [];
-
-		if (attachments.length === 0) {
-			return { attachmentsUploaded: uploaded, attachmentsFailed: failed, attachmentUuids: uuids };
-		}
-
-		for (const attachment of attachments) {
-			try {
-				const result = await uploadManualAttachment(context, itemIndex, jobUuid, attachment);
-				uploaded.push(result.fileName);
-				uuids.push(result.uuid);
-			} catch (error) {
-				const name =
-					attachment.fileName ||
-					attachment.binaryPropertyName ||
-					attachment.fileUrl ||
-					'unknown';
-				failed.push(name);
+		(config.attachmentsInput.attachment || []).forEach((a, i) => {
+			if (a.sourceType === 'binary') {
+				const prop = a.binaryPropertyName || 'data';
+				tasks.push({
+					label: a.fileName || prop,
+					run: () =>
+						uploadBinaryProperty(context, itemIndex, jobUuid, prop, uuidFor(`attachment:manual:${i}`), a.fileName),
+				});
+			} else if (a.fileUrl) {
+				const url = a.fileUrl;
+				tasks.push({
+					label: a.fileName || url,
+					run: () => uploadFromUrl(context, jobUuid, url, uuidFor(`attachment:manual:${i}`), a.fileName),
+				});
+			} else {
+				failed.push(`attachment ${i + 1}: no File URL given`);
 			}
+		});
+	}
+
+	for (const task of tasks) {
+		try {
+			const result = await task.run();
+			uploaded.push(result.fileName);
+			uuids.push(result.uuid);
+		} catch (error) {
+			failed.push(`${task.label}: ${reason(error)}`);
 		}
 	}
 
-	return {
-		attachmentsUploaded: uploaded,
-		attachmentsFailed: failed,
-		attachmentUuids: uuids,
-	};
+	return { attachmentsUploaded: uploaded, attachmentsFailed: failed, attachmentUuids: uuids };
 }

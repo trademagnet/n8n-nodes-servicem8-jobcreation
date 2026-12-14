@@ -13,10 +13,11 @@ export {
 } from './attachmentsUpload';
 
 export {
-	assignBadges,
-	type BadgesAssignInput,
-	type BadgesAssignResult,
-} from './badgesAssign';
+	resolveJobReferences,
+	parseJobBadges,
+	type JobReferences,
+	type JobReferencesInput,
+} from './jobReferences';
 
 export {
 	buildSystemReportNote,

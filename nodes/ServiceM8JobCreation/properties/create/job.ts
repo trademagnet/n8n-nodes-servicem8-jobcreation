@@ -37,6 +37,6 @@ export const jobProperties: INodeProperties[] = [
 				operation: ['create'],
 			},
 		},
-		description: 'Initial status for the job',
+		description: 'Initial status for the job. From an expression, any case works ("quote", "work order", "WO", "completed").',
 	},
 ];

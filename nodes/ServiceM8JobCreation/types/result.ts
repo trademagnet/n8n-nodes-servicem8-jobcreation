@@ -54,6 +54,8 @@ export interface ExecutionDebug {
 	reason: string;
 	clientsChecked: number;
 	executionTimeMs: number;
+	/** How duplicate protection was keyed for this item: input, execution, custom or off. */
+	duplicateProtection?: string;
 	// Debug: address data received
 	clientAddressParts?: {
 		street: string;
@@ -67,7 +69,12 @@ export interface ExecutionDebug {
 
 export interface ExecutionResult {
 	success: boolean;
-	error: string;
+	/**
+	 * null on success. Must not be an empty string: n8n's Retry on Fail treats
+	 * any non-null `error` on the first output item as a failure and runs the
+	 * node again, which is what used to create duplicate jobs.
+	 */
+	error: string | null;
 	jobUuid: string;
 	jobNumber: string;
 	clientUuid: string;
@@ -76,13 +83,24 @@ export interface ExecutionResult {
 	debug: ExecutionDebug;
 	createdRecords: CreatedRecords;
 	partialFailures: string[];
+	/** Input the node tidied up or ignored (bad email, unknown badge name...). */
+	warnings: string[];
+	/** True when this exact request was already completed earlier: the existing job is returned and nothing is re-sent. */
+	alreadyProcessed: boolean;
+	/** True when an earlier attempt was interrupted and this run finished it off instead of starting again. */
+	resumed: boolean;
 }
 
 // ============= Update Job Results =============
 
 export interface JobUpdateResult {
 	success: boolean;
-	error: string;
+	/**
+	 * null on success. Must not be an empty string: n8n's Retry on Fail treats
+	 * any non-null `error` on the first output item as a failure and runs the
+	 * node again, which is what used to create duplicate jobs.
+	 */
+	error: string | null;
 	jobUuid: string;
 	jobNumber: string;
 	fieldsUpdated: string[];
@@ -92,6 +110,10 @@ export interface JobUpdateResult {
 	attachmentsFailed: string[];
 	noteAdded: boolean;
 	createdRecords: CreatedRecordsUpdate;
+	categoryName: string;
+	queueName: string;
+	partialFailures: string[];
+	warnings: string[];
 }
 
 // ============= Default/Empty Result Factories =============
@@ -156,7 +178,7 @@ export function createEmptyDebug(): ExecutionDebug {
 export function createEmptyExecutionResult(): ExecutionResult {
 	return {
 		success: false,
-		error: '',
+		error: null,
 		jobUuid: '',
 		jobNumber: '',
 		clientUuid: '',
@@ -165,13 +187,16 @@ export function createEmptyExecutionResult(): ExecutionResult {
 		debug: createEmptyDebug(),
 		createdRecords: createEmptyCreatedRecords(),
 		partialFailures: [],
+		warnings: [],
+		alreadyProcessed: false,
+		resumed: false,
 	};
 }
 
 export function createEmptyUpdateResult(): JobUpdateResult {
 	return {
 		success: false,
-		error: '',
+		error: null,
 		jobUuid: '',
 		jobNumber: '',
 		fieldsUpdated: [],
@@ -181,5 +206,9 @@ export function createEmptyUpdateResult(): JobUpdateResult {
 		attachmentsFailed: [],
 		noteAdded: false,
 		createdRecords: createEmptyCreatedRecordsUpdate(),
+		categoryName: '',
+		queueName: '',
+		partialFailures: [],
+		warnings: [],
 	};
 }

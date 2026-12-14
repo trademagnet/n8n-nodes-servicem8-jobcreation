@@ -1,6 +1,6 @@
 /**
  * Job Creation Operations
- * Create job and job contact, clean up empty contacts
+ * Create job and job contact (idempotent uuids), clean up empty contacts
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
@@ -19,6 +19,9 @@ export interface JobCreateInput {
 	jobAddress: string;
 	clientAddress: string;
 	jobDetails: string;
+	categoryUuid?: string;
+	queueUuid?: string;
+	badgeUuids?: string[];
 }
 
 export interface JobContactInput {
@@ -35,23 +38,30 @@ export interface JobCreateResult {
 }
 
 /**
- * Create a new job
+ * Create a new job (category, queue and badges included in the same call)
  */
 export async function createNewJob(
 	context: IExecuteFunctions,
 	input: JobCreateInput,
+	jobUuid: string,
+	itemIndex?: number,
 ): Promise<JobCreateResult> {
-	const jobResult = await createJob(context, {
-		company_uuid: input.clientUuid,
-		status: input.jobStatus,
-		job_address: input.jobAddress,
-		billing_address: input.clientAddress,
-		job_description: input.jobDetails,
-	});
-
-	return {
-		jobUuid: jobResult.uuid,
-	};
+	const jobResult = await createJob(
+		context,
+		jobUuid,
+		{
+			company_uuid: input.clientUuid,
+			status: input.jobStatus,
+			job_address: input.jobAddress,
+			billing_address: input.clientAddress,
+			job_description: input.jobDetails,
+			category_uuid: input.categoryUuid,
+			queue_uuid: input.queueUuid,
+			badges: input.badgeUuids && input.badgeUuids.length > 0 ? JSON.stringify(input.badgeUuids) : undefined,
+		},
+		itemIndex,
+	);
+	return { jobUuid: jobResult.uuid };
 }
 
 /**
@@ -60,18 +70,22 @@ export async function createNewJob(
 export async function createNewJobContact(
 	context: IExecuteFunctions,
 	input: JobContactInput,
+	jobContactUuid: string,
+	itemIndex?: number,
 ): Promise<string> {
-	const contactUuid = await createJobContact(context, {
-		job_uuid: input.jobUuid,
-		first: input.firstName,
-		last: input.lastName,
-		email: input.email || undefined,
-		phone: input.phone || undefined,
-		mobile: input.mobile || undefined,
-		is_primary_contact: true,
-	});
-
-	return contactUuid;
+	return createJobContact(
+		context,
+		jobContactUuid,
+		{
+			job_uuid: input.jobUuid,
+			first: input.firstName,
+			last: input.lastName,
+			email: input.email || undefined,
+			phone: input.phone || undefined,
+			mobile: input.mobile || undefined,
+		},
+		itemIndex,
+	);
 }
 
 /**
@@ -81,6 +95,7 @@ export async function createNewJobContact(
 export async function cleanupEmptyJobContacts(
 	context: IExecuteFunctions,
 	jobUuid: string,
+	keepUuid?: string,
 ): Promise<number> {
 	const jobContactsResponse = await serviceM8Request(context, {
 		method: 'GET',
@@ -92,7 +107,7 @@ export async function cleanupEmptyJobContacts(
 	let deletedCount = 0;
 
 	for (const contact of jobContacts) {
-		// Delete contacts that have no useful data
+		if (contact.uuid === keepUuid) continue;
 		if (!contact.email && !contact.phone && !contact.mobile && !contact.first && !contact.last) {
 			await deleteJobContact(context, contact.uuid);
 			deletedCount++;
@@ -109,21 +124,15 @@ export async function createJobWithContact(
 	context: IExecuteFunctions,
 	jobInput: JobCreateInput,
 	contactInput: Omit<JobContactInput, 'jobUuid'>,
+	uuids: { job: string; jobContact: string },
+	itemIndex?: number,
 ): Promise<{ jobUuid: string; jobContactUuid: string }> {
-	// Create the job
-	const { jobUuid } = await createNewJob(context, jobInput);
-
-	// Create the job contact
-	const jobContactUuid = await createNewJobContact(context, {
-		...contactInput,
-		jobUuid,
-	});
-
-	// Clean up any empty auto-created contacts
-	await cleanupEmptyJobContacts(context, jobUuid);
-
-	return {
-		jobUuid,
-		jobContactUuid,
-	};
+	const { jobUuid } = await createNewJob(context, jobInput, uuids.job, itemIndex);
+	const jobContactUuid = await createNewJobContact(
+		context,
+		{ ...contactInput, jobUuid },
+		uuids.jobContact,
+		itemIndex,
+	);
+	return { jobUuid, jobContactUuid };
 }

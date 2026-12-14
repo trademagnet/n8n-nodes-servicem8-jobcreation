@@ -45,8 +45,8 @@ export const fieldsProperties: INodeProperties[] = [
 				options: [
 					{ name: 'Quote', value: 'Quote' },
 					{ name: 'Work Order', value: 'Work Order' },
-					{ name: 'In Progress', value: 'In Progress' },
 					{ name: 'Completed', value: 'Completed' },
+					{ name: 'Unsuccessful', value: 'Unsuccessful' },
 				],
 				default: 'Quote',
 				description: 'Update the job status',
@@ -66,7 +66,17 @@ export const fieldsProperties: INodeProperties[] = [
 					loadOptionsMethod: 'getCategories',
 				},
 				default: '',
-				description: 'Update the job category',
+				description: 'Update the job category. Choose from the list, or specify a name or UUID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+			},
+			{
+				displayName: 'Queue',
+				name: 'queue_uuid',
+				type: 'options',
+				typeOptions: {
+					loadOptionsMethod: 'getQueues',
+				},
+				default: '',
+				description: 'Move the job to a queue. Choose from the list, or specify a name or UUID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
 			},
 		],
 	},

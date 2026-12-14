@@ -38,6 +38,9 @@ export interface SystemReportInput {
 	enableAttachments: boolean;
 	attachmentsUploaded: string[];
 	attachmentsFailed: string[];
+
+	// Input that was tidied up or ignored
+	warnings?: string[];
 }
 
 export interface NotesCreateResult {
@@ -115,6 +118,10 @@ export function buildSystemReportNote(input: SystemReportInput): string {
 		}
 	}
 
+	if (input.warnings && input.warnings.length > 0) {
+		for (const w of input.warnings) reportLines.push(`⚠️ ${w}`);
+	}
+
 	// Branding footer
 	reportLines.push('');
 	reportLines.push('─'.repeat(30));
@@ -134,18 +141,19 @@ export async function createNotes(
 	systemReportInput: SystemReportInput,
 	enableCustomNote: boolean,
 	customNoteContent: string,
+	uuids: { system: string; custom: string },
 ): Promise<NotesCreateResult> {
-	// Create system report note
-	const systemReportNote = buildSystemReportNote(systemReportInput);
-	const systemNoteUuid = await createJobNote(context, jobUuid, systemReportNote);
-
-	// Create custom note if enabled
+	// The custom note goes first: the system note doubles as the "this item is
+	// finished" marker that duplicate protection looks for.
 	let customNoteAdded = false;
 	let customNoteUuid = '';
-	if (enableCustomNote && customNoteContent) {
-		customNoteUuid = await createJobNote(context, jobUuid, customNoteContent);
+	if (enableCustomNote && customNoteContent.trim()) {
+		customNoteUuid = await createJobNote(context, uuids.custom, jobUuid, customNoteContent);
 		customNoteAdded = true;
 	}
+
+	const systemReportNote = buildSystemReportNote(systemReportInput);
+	const systemNoteUuid = await createJobNote(context, uuids.system, jobUuid, systemReportNote);
 
 	return {
 		systemNoteAdded: true,

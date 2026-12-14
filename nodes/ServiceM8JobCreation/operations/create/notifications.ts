@@ -4,7 +4,8 @@
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
-import { sendSms, sendEmail, getJob } from '../../helpers/api';
+import { sendSms, sendEmail } from '../../helpers/api';
+import { normalizeEmail } from './inputProcessor';
 
 export type NotificationType = 'email' | 'sms';
 export type EmailFormat = 'html' | 'text';
@@ -31,12 +32,15 @@ export interface NotificationsInput {
 	clientName: string;
 	jobAddress: string;
 	jobDetails: string;
+	jobNumber: string;
 	attachmentUuids?: string[];
 }
 
 export interface NotificationsResult {
 	emailsSent: number;
 	smsSent: number;
+	/** "<recipient>: <reason>" for each notification that could not be sent. */
+	failed: string[];
 }
 
 /**
@@ -52,12 +56,11 @@ function replacePlaceholders(
 		jobDetails: string;
 	},
 ): string {
-	return template
-		.replace(/\{\{name\}\}/g, values.name)
-		.replace(/\{\{jobNumber\}\}/g, values.jobNumber)
-		.replace(/\{\{clientName\}\}/g, values.clientName)
-		.replace(/\{\{jobAddress\}\}/g, values.jobAddress)
-		.replace(/\{\{jobDetails\}\}/g, values.jobDetails);
+	// Function replacer so values containing "$&" or "$1" are inserted literally.
+	return template.replace(
+		/\{\{\s*(name|jobNumber|clientName|jobAddress|jobDetails)\s*\}\}/g,
+		(_match, key: keyof typeof values) => values[key] ?? '',
+	);
 }
 
 
@@ -74,8 +77,9 @@ async function sendEmailNotification(
 	jobDetails: string,
 	attachmentUuids: string[],
 ): Promise<boolean> {
-	const recipientEmail = recipient.email;
+	const recipientEmail = normalizeEmail(recipient.email).email;
 	if (!recipientEmail) {
+		if (recipient.email) throw new Error(`"${recipient.email}" is not a valid email address`);
 		return false;
 	}
 
@@ -134,7 +138,7 @@ async function sendSmsNotification(
 	jobAddress: string,
 	jobDetails: string,
 ): Promise<boolean> {
-	const recipientPhone = recipient.phone;
+	const recipientPhone = (recipient.phone || '').trim();
 	if (!recipientPhone) {
 		return false;
 	}
@@ -164,25 +168,21 @@ export async function sendNotifications(
 	context: IExecuteFunctions,
 	input: NotificationsInput,
 ): Promise<NotificationsResult> {
+	const failed: string[] = [];
 	if (!input.enableNotifications) {
-		return { emailsSent: 0, smsSent: 0 };
+		return { emailsSent: 0, smsSent: 0, failed };
 	}
 
-	const recipients = input.notificationRecipientsInput.recipient || [];
+	const recipients = input.notificationRecipientsInput?.recipient || [];
 	let emailsSent = 0;
 	let smsSent = 0;
+	const jobNumber = input.jobNumber;
 
-	if (recipients.length === 0) {
-		return { emailsSent, smsSent };
-	}
-
-	// Get job details for notification
-	const jobData = await getJob(context, input.jobUuid);
-	const jobNumber = (jobData.generated_job_id as string) || '';
-
+	// One failed recipient must not stop the others.
 	for (const recipient of recipients) {
 		const notificationType = recipient.notificationType || 'email';
-
+		const who = (notificationType === 'sms' ? recipient.phone : recipient.email) || '(no address)';
+		try {
 		if (notificationType === 'email') {
 			const sent = await sendEmailNotification(
 				context,
@@ -211,10 +211,14 @@ export async function sendNotifications(
 				smsSent++;
 			}
 		}
+		} catch (error) {
+			failed.push(`${notificationType} to ${who}: ${(error as Error).message}`);
+		}
 	}
 
 	return {
 		emailsSent,
 		smsSent,
+		failed,
 	};
 }
