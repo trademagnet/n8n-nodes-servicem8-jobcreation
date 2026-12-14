@@ -110,7 +110,7 @@ describe('clientMatcher', () => {
 			{
 				uuid: 'client-1',
 				name: 'John Smith',
-				is_individual: 1,
+				is_individual: '1',
 				address: '123 Main St, Sydney NSW 2000',
 				address_street: '123 Main St',
 				address_city: 'Sydney',
@@ -122,7 +122,7 @@ describe('clientMatcher', () => {
 			{
 				uuid: 'client-2',
 				name: 'Acme Corporation',
-				is_individual: 0,
+				is_individual: '0',
 				address: '456 Business Ave, Melbourne VIC 3000',
 				address_street: '456 Business Ave',
 				address_city: 'Melbourne',
@@ -134,7 +134,7 @@ describe('clientMatcher', () => {
 			{
 				uuid: 'client-3',
 				name: 'Jane Doe',
-				is_individual: 1,
+				is_individual: '1',
 				address: '789 Other Rd, Brisbane QLD 4000',
 				address_street: '789 Other Rd',
 				address_city: 'Brisbane',
@@ -145,83 +145,21 @@ describe('clientMatcher', () => {
 			},
 		];
 
-		describe('business matching', () => {
-			it('should match on exact business name regardless of address', () => {
-				const result = findBestMatchingClient(
-					'Acme Corporation',
-					{ street: 'Different Address', city: 'Perth', state: 'WA', postcode: '6000', country: 'Australia' },
-					clients,
-					true,
-				);
-				expect(result.client?.uuid).toBe('client-2');
-				expect(result.matchType.name).toBe('exact');
-			});
-
-			it('should match on partial business name with address match', () => {
-				const result = findBestMatchingClient(
-					'Acme Corp',
-					{ street: '456 Business Ave', city: 'Melbourne', state: 'VIC', postcode: '3000', country: 'Australia' },
-					clients,
-					true,
-				);
-				expect(result.client?.uuid).toBe('client-2');
-				expect(result.matchType.name).toBe('partial');
-			});
-
-			it('should not match partial business name without address match', () => {
-				const result = findBestMatchingClient(
-					'Acme',
-					{ street: 'Different Address', city: 'Perth', state: 'WA', postcode: '6000', country: 'Australia' },
-					clients,
-					true,
-				);
-				expect(result.client).toBeNull();
-			});
+		// Since v1.1 matching is exact name only (case/punctuation-insensitive);
+		// addresses are not compared.
+		it('matches an exact name regardless of case and punctuation', () => {
+			expect(findBestMatchingClient('acme corporation', clients).client?.uuid).toBe('client-2');
+			expect(findBestMatchingClient('ACME-Corporation', clients).client?.uuid).toBe('client-2');
+			expect(findBestMatchingClient('John Smith', clients).matchType.name).toBe('exact');
 		});
 
-		describe('individual matching', () => {
-			it('should match on exact name with exact address', () => {
-				const result = findBestMatchingClient(
-					'John Smith',
-					{ street: '123 Main St', city: 'Sydney', state: 'NSW', postcode: '2000', country: 'Australia' },
-					clients,
-					false,
-				);
-				expect(result.client?.uuid).toBe('client-1');
-				expect(result.matchType.name).toBe('exact');
-				expect(result.matchType.address).toBe('exact');
-			});
-
-			it('should not match exact name with different address (different person)', () => {
-				const result = findBestMatchingClient(
-					'John Smith',
-					{ street: '999 Different St', city: 'Perth', state: 'WA', postcode: '6000', country: 'Australia' },
-					clients,
-					false,
-				);
-				expect(result.client).toBeNull();
-			});
-
-			it('should match partial name with address match', () => {
-				const result = findBestMatchingClient(
-					'Smith',
-					{ street: '123 Main St', city: 'Sydney', state: 'NSW', postcode: '2000', country: 'Australia' },
-					clients,
-					false,
-				);
-				expect(result.client?.uuid).toBe('client-1');
-				expect(result.matchType.name).toBe('partial');
-			});
+		it('does not match a partial name', () => {
+			expect(findBestMatchingClient('Acme Corp', clients).client).toBeNull();
+			expect(findBestMatchingClient('Smith', clients).client).toBeNull();
 		});
 
-		it('should return null when no clients match', () => {
-			const result = findBestMatchingClient(
-				'Unknown Person',
-				{ street: 'Unknown Address', city: 'Unknown', state: 'XX', postcode: '0000', country: 'Australia' },
-				clients,
-				false,
-			);
-			expect(result.client).toBeNull();
+		it('returns null when no clients match', () => {
+			expect(findBestMatchingClient('Unknown Person', clients).client).toBeNull();
 		});
 	});
 
@@ -256,20 +194,34 @@ describe('clientMatcher', () => {
 			expect(result.needsContact).toBe(false);
 		});
 
-		it('should create contact on existing client when contact does not exist', () => {
+		it('should create a contact on an existing business when the contact does not exist', () => {
 			const result = determineAction({
 				contactExists: false,
 				existingContactClientUuid: null,
 				matchedClient: { uuid: 'client-1', name: 'Test' } as ServiceM8Client,
-				matchType: { name: 'exact', address: 'exact' },
+				matchType: { name: 'exact', address: 'none' },
 				matchReason: 'Exact match',
-				isBusiness: false,
-				kind: 'person',
+				isBusiness: true,
+				kind: 'business',
 			});
 			expect(result.action).toBe('create_contact_and_job');
 			expect(result.needsClient).toBe(false);
 			expect(result.needsContact).toBe(true);
 			expect(result.clientUuid).toBe('client-1');
+		});
+
+		it('should create a suffixed client for an individual whose name matches but contact does not', () => {
+			const result = determineAction({
+				contactExists: false,
+				existingContactClientUuid: null,
+				matchedClient: { uuid: 'client-1', name: 'Test' } as ServiceM8Client,
+				matchType: { name: 'exact', address: 'none' },
+				matchReason: 'Exact match',
+				isBusiness: false,
+				kind: 'person',
+			});
+			expect(result.needsClient).toBe(true);
+			expect(result.needsNameSuffix).toBe(true);
 		});
 
 		it('should use existing business on exact name match', () => {

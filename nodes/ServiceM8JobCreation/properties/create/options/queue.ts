@@ -18,7 +18,7 @@ export const queueProperties: INodeProperties[] = [
 		description: 'Whether to assign the job to a queue',
 	},
 	{
-		displayName: 'Use Dynamic Queue Name',
+		displayName: 'Set Queue From Expression',
 		name: 'queueDynamic',
 		type: 'boolean',
 		default: false,
@@ -28,7 +28,7 @@ export const queueProperties: INodeProperties[] = [
 				enableQueue: [true],
 			},
 		},
-		description: 'Use a dynamic queue name from expression instead of dropdown',
+		description: 'Whether to set the queue from an expression (a name or UUID) instead of picking it from the list',
 	},
 	{
 		displayName: 'Queue',
@@ -45,10 +45,10 @@ export const queueProperties: INodeProperties[] = [
 				queueDynamic: [false],
 			},
 		},
-		description: 'Queue to assign the job to',
+		description: 'Queue to assign the job to. Choose from the list, or specify a name or UUID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
 	},
 	{
-		displayName: 'Queue Name',
+		displayName: 'Queue (Name or UUID)',
 		name: 'queueName',
 		type: 'string',
 		default: '',
@@ -59,6 +59,6 @@ export const queueProperties: INodeProperties[] = [
 				queueDynamic: [true],
 			},
 		},
-		description: 'Queue name to look up (case-insensitive)',
+		description: 'A queue name (any case) or UUID. Unknown values are reported in warnings and the job is still created.',
 	},
 ];

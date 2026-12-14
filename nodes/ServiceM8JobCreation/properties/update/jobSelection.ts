@@ -50,13 +50,13 @@ export const jobSelectionProperties: INodeProperties[] = [
 		name: 'jobNumber',
 		type: 'string',
 		default: '',
-		placeholder: 'J00123',
+		placeholder: 'e.g. 1234',
 		displayOptions: {
 			show: {
 				operation: ['update'],
 				jobSelectionMode: ['dynamic'],
 			},
 		},
-		description: 'The job number (e.g., J00123) to update',
+		description: 'The job number (1234 or #1234) or the job UUID',
 	},
 ];

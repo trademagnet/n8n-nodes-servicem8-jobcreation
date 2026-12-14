@@ -4,46 +4,56 @@
  */
 
 import type { IExecuteFunctions, INodeExecutionData, IDataObject } from 'n8n-workflow';
-import { NodeOperationError } from 'n8n-workflow';
+import { NodeApiError, NodeOperationError } from 'n8n-workflow';
 import { executeJobCreation, executeJobUpdate } from './operations';
 import { createEmptyExecutionResult, createEmptyUpdateResult } from './types';
 
-export async function execute(
-	this: IExecuteFunctions,
-): Promise<INodeExecutionData[][]> {
+function toNodeError(context: IExecuteFunctions, error: unknown, itemIndex: number): NodeApiError | NodeOperationError {
+	if (error instanceof NodeApiError || error instanceof NodeOperationError) {
+		if (error.context && error.context.itemIndex === undefined) error.context.itemIndex = itemIndex;
+		return error;
+	}
+	return new NodeOperationError(context.getNode(), error as Error, { itemIndex });
+}
+
+export async function execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 	const items = this.getInputData();
 	const returnData: INodeExecutionData[] = [];
 
 	for (let i = 0; i < items.length; i++) {
+		let operation = 'create';
 		try {
-			const operation = this.getNodeParameter('operation', i) as string;
+			operation = this.getNodeParameter('operation', i) as string;
 
-			let result: IDataObject;
-			if (operation === 'update') {
-				result = (await executeJobUpdate(this, i)) as unknown as IDataObject;
-			} else {
-				result = (await executeJobCreation(this, i)) as unknown as IDataObject;
-			}
+			const result =
+				operation === 'update'
+					? ((await executeJobUpdate(this, i)) as unknown as IDataObject)
+					: ((await executeJobCreation(this, i)) as unknown as IDataObject);
 
-			returnData.push({
-				json: result,
-				pairedItem: i,
-			});
+			returnData.push({ json: result, pairedItem: { item: i } });
 		} catch (error) {
-			if (this.continueOnFail()) {
-				const operation = this.getNodeParameter('operation', i) as string;
-				const errorResult = operation === 'update'
-					? { ...createEmptyUpdateResult(), error: (error as Error).message }
-					: { ...createEmptyExecutionResult(), error: (error as Error).message };
+			const nodeError = toNodeError(this, error, i);
 
-				returnData.push({
-					json: errorResult as unknown as IDataObject,
-					pairedItem: i,
-				});
-			} else {
-				if (error instanceof NodeOperationError) throw error;
-				throw new NodeOperationError(this.getNode(), error as Error, { itemIndex: i });
+			if (!this.continueOnFail()) {
+				throw nodeError;
 			}
+
+			// Keep the usual output shape so downstream expressions still resolve,
+			// and attach the error to the item so "Continue (using error output)"
+			// sends it down the error branch.
+			const base = operation === 'update' ? createEmptyUpdateResult() : createEmptyExecutionResult();
+			returnData.push({
+				json: {
+					...(base as unknown as IDataObject),
+					error: nodeError.message,
+					errorDetails: {
+						description: nodeError.description ?? '',
+						httpCode: (nodeError as NodeApiError).httpCode ?? '',
+					},
+				},
+				error: nodeError,
+				pairedItem: { item: i },
+			});
 		}
 	}
 

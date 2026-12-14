@@ -1,12 +1,13 @@
 /**
  * Client Creation Operations
- * Create client and company contact
+ * Create client and company contact (with idempotent, pre-derived uuids)
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
 import type { AddressParts, ServiceM8Client, ServiceM8Contact } from '../../types';
 import { createClient, createCompanyContact } from '../../helpers/api';
-import { checkContactExistsOnClient } from './contactLookup';
+import { rememberClient, rememberContact } from '../../helpers/runCache';
+import { checkContactExistsOnClient, type ContactIdentifiers } from './contactLookup';
 import { findNextAvailableName } from '../../helpers/clientMatcher';
 
 export interface ClientCreateInput {
@@ -48,6 +49,8 @@ export async function createClientIfNeeded(
 	needsNameSuffix: boolean = false,
 	allClients: ServiceM8Client[] = [],
 	personIdentityContacts: ServiceM8Contact[] = [],
+	newClientUuid: string = '',
+	itemIndex?: number,
 ): Promise<ClientCreateResult> {
 	if (!needsClient && existingClientUuid) {
 		return {
@@ -57,11 +60,11 @@ export async function createClientIfNeeded(
 		};
 	}
 
-	// Belt-and-braces: for individuals, if any matching contact already lives on a
-	// known client, reuse that client rather than creating a suffixed duplicate.
+	// For individuals, if any matching contact already lives on a known client,
+	// reuse that client rather than creating a suffixed duplicate.
 	if (needsNameSuffix && personIdentityContacts.length > 0) {
 		for (const contact of personIdentityContacts) {
-			const existing = allClients.find(c => c.uuid === contact.company_uuid);
+			const existing = allClients.find((c) => c.uuid === contact.company_uuid);
 			if (existing) {
 				return {
 					clientUuid: existing.uuid,
@@ -72,20 +75,37 @@ export async function createClientIfNeeded(
 		}
 	}
 
-	// Generate unique name if there's a conflict
 	const clientName = needsNameSuffix
 		? findNextAvailableName(input.clientName, allClients)
 		: input.clientName;
 
-	const clientUuid = await createClient(context, {
+	const clientUuid = await createClient(
+		context,
+		newClientUuid,
+		{
+			name: clientName,
+			is_individual: input.isIndividual,
+			address: input.clientAddress,
+			address_street: input.clientAddressParts.street,
+			address_city: input.clientAddressParts.city,
+			address_state: input.clientAddressParts.state,
+			address_postcode: input.clientAddressParts.postcode,
+			address_country: input.clientAddressParts.country,
+		},
+		itemIndex,
+	);
+
+	await rememberClient(context, {
+		uuid: clientUuid,
 		name: clientName,
-		is_individual: input.isIndividual,
+		is_individual: String(input.isIndividual),
 		address: input.clientAddress,
 		address_street: input.clientAddressParts.street,
 		address_city: input.clientAddressParts.city,
 		address_state: input.clientAddressParts.state,
 		address_postcode: input.clientAddressParts.postcode,
 		address_country: input.clientAddressParts.country,
+		active: 1,
 	});
 
 	return {
@@ -102,28 +122,22 @@ export async function createCompanyContactIfNeeded(
 	context: IExecuteFunctions,
 	needsContact: boolean,
 	clientUuid: string,
-	contactLookupField: 'email' | 'mobile' | 'phone' | null,
+	identifiers: ContactIdentifiers,
 	input: ContactCreateInput,
+	newContactUuid: string = '',
+	itemIndex?: number,
 ): Promise<ContactCreateResult> {
-	// Check if contact already exists on target client
-	if (needsContact && contactLookupField) {
-		const identifier = input.email || input.mobile || input.phone || '';
-		const exists = await checkContactExistsOnClient(
-			context,
-			clientUuid,
-			contactLookupField,
-			identifier,
-		);
-		if (exists) {
-			return { contactCreated: false };
-		}
-	}
-
 	if (!needsContact) {
 		return { contactCreated: false };
 	}
 
-	const contactUuid = await createCompanyContact(context, {
+	// The same person may already be on this client (matched on any identifier).
+	const existing = await checkContactExistsOnClient(context, clientUuid, identifiers);
+	if (existing) {
+		return { contactUuid: existing.uuid, contactCreated: false };
+	}
+
+	const data = {
 		company_uuid: clientUuid,
 		first: input.firstName,
 		last: input.lastName,
@@ -131,6 +145,19 @@ export async function createCompanyContactIfNeeded(
 		phone: input.phone || undefined,
 		mobile: input.mobile || undefined,
 		type: 'BILLING',
+	};
+	const contactUuid = await createCompanyContact(context, newContactUuid, data, itemIndex);
+
+	await rememberContact(context, {
+		uuid: contactUuid,
+		company_uuid: clientUuid,
+		first: data.first,
+		last: data.last,
+		email: data.email ?? '',
+		phone: data.phone ?? '',
+		mobile: data.mobile ?? '',
+		type: 'BILLING',
+		active: 1,
 	});
 
 	return {

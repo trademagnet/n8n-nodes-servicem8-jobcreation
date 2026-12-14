@@ -31,7 +31,14 @@ export function buildAddressString(parts: AddressParts): string {
  * Normalize a string for matching (lowercase, remove special chars)
  */
 export function normalizeForMatching(str: string | undefined | null): string {
-	return (str || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '');
+	// Strip accents, then keep letters and digits from any script, so non-Latin
+	// names do not all collapse to the same empty string.
+	return (str || '')
+		.normalize('NFKD')
+		.replace(/[̀-ͯ]/g, '')
+		.toLowerCase()
+		.trim()
+		.replace(/[^\p{L}\p{N}]/gu, '');
 }
 
 /**

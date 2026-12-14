@@ -12,7 +12,7 @@ import type {
 	ServiceM8Contact,
 	MatchResult,
 } from '../../types';
-import { serviceM8Request, parseArrayResponse } from '../../helpers/api';
+import { getAllClients } from '../../helpers/runCache';
 import {
 	findBestMatchingClient,
 	determineAction,
@@ -42,13 +42,8 @@ export interface ActionResult extends ActionDecisionResult {
 export async function lookupClients(
 	context: IExecuteFunctions,
 ): Promise<ServiceM8Client[]> {
-	const clientsResponse = await serviceM8Request(context, {
-		method: 'GET',
-		endpoint: '/api_1.0/company.json',
-		query: { $filter: 'active eq 1' },
-	});
-
-	return parseArrayResponse<ServiceM8Client>(clientsResponse);
+	// Fetched once per node run and shared across items (see runCache).
+	return getAllClients(context);
 }
 
 /**

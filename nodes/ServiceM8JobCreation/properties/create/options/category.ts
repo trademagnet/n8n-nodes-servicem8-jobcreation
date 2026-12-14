@@ -18,7 +18,7 @@ export const categoryProperties: INodeProperties[] = [
 		description: 'Whether to assign a category to the job',
 	},
 	{
-		displayName: 'Use Dynamic Category Name',
+		displayName: 'Set Category From Expression',
 		name: 'categoryDynamic',
 		type: 'boolean',
 		default: false,
@@ -28,7 +28,7 @@ export const categoryProperties: INodeProperties[] = [
 				enableCategory: [true],
 			},
 		},
-		description: 'Use a dynamic category name from expression instead of dropdown',
+		description: 'Whether to set the category from an expression (a name or UUID) instead of picking it from the list',
 	},
 	{
 		displayName: 'Category',
@@ -45,13 +45,14 @@ export const categoryProperties: INodeProperties[] = [
 				categoryDynamic: [false],
 			},
 		},
-		description: 'Category to assign to the job',
+		description: 'Category to assign to the job. Choose from the list, or specify a name or UUID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
 	},
 	{
-		displayName: 'Category Name',
+		displayName: 'Category (Name or UUID)',
 		name: 'categoryName',
 		type: 'string',
 		default: '',
+		placeholder: 'e.g. VIP or c23febb2-21f3-4410-a47a-22120612fc3b',
 		displayOptions: {
 			show: {
 				operation: ['create'],
@@ -59,6 +60,6 @@ export const categoryProperties: INodeProperties[] = [
 				categoryDynamic: [true],
 			},
 		},
-		description: 'Category name to look up (case-insensitive)',
+		description: 'A category name (any case) or UUID. If an array is given, the first match is used. Unknown values are reported in warnings and the job is still created.',
 	},
 ];

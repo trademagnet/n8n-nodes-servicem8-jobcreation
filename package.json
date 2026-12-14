@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-servicem8-jobcreation",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "n8n node for creating ServiceM8 jobs with intelligent client/contact deduplication",
   "keywords": [
     "n8n-community-node-package",

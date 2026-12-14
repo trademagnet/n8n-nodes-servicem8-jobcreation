@@ -39,21 +39,47 @@ To get your API key:
 
 Creates a new ServiceM8 job with intelligent client/contact deduplication.
 
+#### Retries and Duplicate Protection
+
+Safe to use with n8n's **Retry On Fail**, **Retry execution**, and webhooks that fire more than once.
+
+Every record the node creates (client, contact, job, job contact, notes, attachments) gets a UUID derived from the request. ServiceM8 treats a repeat of the same UUID as an update, so a repeated request:
+
+- **finishes** a job that an earlier attempt started but did not complete (`resumed: true`), or
+- **returns** the job made the first time, without creating or sending anything again (`alreadyProcessed: true`).
+
+How a "repeat" is recognised is set in **Additional Options > Duplicate Protection**:
+
+| Mode | A repeat is... |
+|------|----------------|
+| Same Input on the Same Day (default) | the same workflow, node, item position and input values on the same UTC day |
+| Same Execution Only | the same execution (n8n Retry On Fail only) |
+| Custom Key | the same **Idempotency Key**, e.g. `{{ $json.submissionId }}`, at any time |
+| Off | never (every run creates new records) |
+
+Before v1.4.0, a successful run returned `"error": ""`. n8n's Retry On Fail treats any non-null `error` on the first item as a failure, so it re-ran successful runs until it reached Max Tries: one job became three. Success now returns `"error": null`.
+
 #### How Deduplication Works
 
-1. **Contact Lookup**: Searches for existing contacts by email > mobile > phone (in priority order)
+1. **Contact Lookup**: Matches existing contacts by email (any case) or phone. Phone numbers match whatever format they were stored in (`0412 345 678`, `+61412345678`, `+61 412 345 678`…), in either the mobile or the phone field.
 2. **Client Matching**: If a contact is found, checks if it belongs to a matching client
-3. **Decision Matrix**: Determines whether to use an existing client or create a new one based on:
-   - Name match quality (exact, partial, none)
-   - Address match quality (exact, near, none)
-   - Business vs individual classification
+3. **Decision Matrix**: Determines whether to use an existing client or create a new one based on exact name match (case and punctuation ignored) and business vs individual classification.
 
-#### Required Fields
+Clients and contacts are fetched once per node run and shared by all items.
 
-| Field | Description |
-|-------|-------------|
-| **First Name** | Required for individuals. Can be omitted if Business Name is provided. |
-| **Email, Phone, or Mobile** | At least one contact method is required for deduplication. |
+#### Input Handling
+
+Input is tidied up rather than rejected. Anything changed or ignored is listed in `warnings` and in the job's report note.
+
+| Input | Handling |
+|-------|----------|
+| No name at all | Uses the email name, phone, or "Unknown Customer" |
+| No email, phone or mobile | Job is still created; the contact cannot be matched to an existing one |
+| Email like `Jane <JANE@x.com>`, `mailto:…`, several addresses | First valid address, lowercased. Invalid emails are ignored |
+| 1300/1800/13xx, overseas numbers | Kept as typed (digits and leading +) instead of dropped |
+| Job Status in any case or alias (`quote`, `WO`, `complete`) | Mapped to Quote / Work Order / Completed / Unsuccessful. Only an unknown status stops the item, before anything is created |
+| Job Details over 65,535 bytes | Trimmed to ServiceM8's limit |
+| Chinese, Arabic, emoji… in names/description | Warned: ServiceM8 stores these as `?` (notes keep them) |
 
 #### Contact Information
 
@@ -99,29 +125,31 @@ Creates a new ServiceM8 job with intelligent client/contact deduplication.
 
 All optional features have an enable toggle. When enabled, additional configuration fields appear.
 
+Category, badges and queue accept **names or UUIDs**, from the dropdown or from an expression. They are resolved before the job is created and saved on the job in the same call. Values that don't exist are reported in `warnings` / `*Missing` and the job is still created. After saving, the node reads the job back and warns about anything ServiceM8 did not keep (it removes Completed jobs from queues, for example).
+
 **Category Assignment**:
 | Field | Description |
 |-------|-------------|
-| Enable Category | Toggle to enable |
-| Use Dynamic Category | Toggle between dropdown or expression input |
+| Assign Category | Toggle to enable |
+| Set Category From Expression | Toggle between dropdown or expression input |
 | Category | Dropdown selection (loads from ServiceM8) |
-| Category Name | Text/expression input for dynamic mode |
+| Category (Name or UUID) | e.g. `VIP` or `{{ $json.categoryUuid }}` |
 
 **Badges Assignment**:
 | Field | Description |
 |-------|-------------|
-| Enable Badges | Toggle to enable |
-| Use Dynamic Badges | Toggle between multi-select or expression input |
+| Assign Badges | Toggle to enable |
+| Set Badges From Expression | Toggle between multi-select or expression input |
 | Badges | Multi-select dropdown (loads from ServiceM8) |
-| Badge Names | Comma-separated names for dynamic mode |
+| Badges (Names or UUIDs) | An array, comma-separated list or JSON array string, names and UUIDs mixed, e.g. `{{ ["VIP", "f15667a3-4a8c-4c48-8219-2212044e701b"] }}` |
 
 **Queue Assignment**:
 | Field | Description |
 |-------|-------------|
-| Enable Queue | Toggle to enable |
-| Use Dynamic Queue | Toggle between dropdown or expression input |
+| Assign to Queue | Toggle to enable |
+| Set Queue From Expression | Toggle between dropdown or expression input |
 | Queue | Dropdown selection (loads from ServiceM8) |
-| Queue Name | Text/expression input for dynamic mode |
+| Queue (Name or UUID) | e.g. `new lead` or a queue UUID |
 
 **Notifications**:
 | Field | Description |
@@ -175,6 +203,8 @@ Each notification recipient has the following options:
 | Field | Description |
 |-------|-------------|
 | Individual Name Format | "First Last" or "Last, First" - must match your ServiceM8 settings |
+| Duplicate Protection | How a repeated request is recognised (see Retries and Duplicate Protection) |
+| Idempotency Key | Your own unique request id, for Custom Key mode |
 | Return Headers | Include all created record UUIDs in output |
 
 ---
@@ -189,19 +219,20 @@ Updates an existing ServiceM8 job with optional badges, attachments, and notes.
 |-------|-------------|
 | Job Selection Mode | "Select from Dropdown" or "Enter Job Number" |
 | Job | Dropdown selection of recent jobs |
-| Job Number | Manual entry (e.g., "J00123") |
+| Job Number | `1234`, `#1234`, or the job UUID |
 
 #### Update Fields
 
 Collection of job fields that can be updated:
-- Status
+- Status (Quote, Work Order, Completed, Unsuccessful; any case from an expression)
 - Job Description
 - Job Address
-- And more (based on ServiceM8 API)
+- Category (name or UUID)
+- Queue (name or UUID)
 
 #### Optional Features
 
-**Add Badges**: Same as Create operation
+**Add Badges**: Added to the badges already on the job (not replaced). Names or UUIDs.
 **Upload Attachments**: Same as Create operation
 **Add Note**: Add a note to the job
 
@@ -209,6 +240,7 @@ Collection of job fields that can be updated:
 
 | Field | Description |
 |-------|-------------|
+| Duplicate Protection / Idempotency Key | A repeated update rewrites the notes it added before instead of adding new ones |
 | Return Headers | Include created record UUIDs (note, attachments) in output |
 
 ---
@@ -222,7 +254,11 @@ Both operations return a **fixed schema** - all fields are always present (empty
 ```json
 {
   "success": true,
-  "error": "",
+  "error": null,
+  "alreadyProcessed": false,
+  "resumed": false,
+  "warnings": ["Badges not found in ServiceM8: \"NonexistentBadge\""],
+  "partialFailures": [],
   "jobUuid": "abc-123-def-456",
   "jobNumber": "J00789",
   "clientUuid": "xyz-789-uvw-012",
@@ -256,7 +292,8 @@ Both operations return a **fixed schema** - all fields are always present (empty
     },
     "reason": "Exact name match with existing client",
     "clientsChecked": 45,
-    "executionTimeMs": 1234
+    "executionTimeMs": 1234,
+    "duplicateProtection": "input"
   },
   "createdRecords": {
     "clientUuid": "xyz-789-uvw-012",
@@ -275,10 +312,14 @@ Both operations return a **fixed schema** - all fields are always present (empty
 ```json
 {
   "success": true,
-  "error": "",
+  "error": null,
   "jobUuid": "abc-123-def-456",
   "jobNumber": "J00789",
   "fieldsUpdated": ["status", "job_description"],
+  "categoryName": "",
+  "queueName": "",
+  "warnings": [],
+  "partialFailures": [],
   "badgesAssigned": ["Priority"],
   "badgesMissing": [],
   "attachmentsUploaded": ["document.pdf"],
@@ -291,9 +332,11 @@ Both operations return a **fixed schema** - all fields are always present (empty
 }
 ```
 
-### Error Output (Continue On Fail)
+### Error Output (On Error: Continue)
 
-When "Continue On Fail" is enabled and an error occurs:
+With **Continue (using error output)** a failed item goes down the error branch. Before v1.4.0 failed items went down the success branch with `success: false`.
+
+With **Continue (regular output)** the failed item stays on the main output with the usual fields plus `error` and `errorDetails`:
 
 ```json
 {
@@ -322,11 +365,13 @@ When "Continue On Fail" is enabled and an error occurs:
 
 | Error | Cause |
 |-------|-------|
-| `First Name is required (or provide a Business Name)` | No first name or business name provided |
-| `At least one contact method is required` | No email, phone, or mobile provided |
-| `No job selected` | Update operation with no job selected |
-| `Job with UUID/number not found` | Job was deleted or doesn't exist |
-| `ServiceM8 API error on {endpoint}` | API authentication, network, or server error |
+| `Job Status "…" is not a ServiceM8 status` | Unknown status. Nothing was created |
+| `No job given to update` | Update operation with no job selected |
+| `Job "…" not found in ServiceM8` | Job was deleted or doesn't exist |
+| `ServiceM8 POST /api_1.0/job.json failed (HTTP 400): <ServiceM8's message>` | ServiceM8 rejected the request; the description says what to check |
+| `Authorization failed - please check your credentials` | Bad or revoked API key |
+
+Rate limits (429), ServiceM8 server errors (5xx) and dropped connections are retried automatically (up to 4 attempts, honouring `Retry-After`) before an error is raised. Emails and SMS are retried only on 429, so a message is never sent twice.
 
 ### Soft Failures (Reported in Output)
 
@@ -337,7 +382,9 @@ These don't stop execution but are reported in the output:
 | `categoryMissing` | Category name not found in ServiceM8 |
 | `badgesMissing` | One or more badge names not found |
 | `queueMissing` | Queue name not found in ServiceM8 |
-| `attachmentsFailed` | Files that failed to upload |
+| `attachmentsFailed` | Files that failed to upload, with the reason |
+| `partialFailures` | Any step after the job was created that failed (attachment, notification, note), with the reason |
+| `warnings` | Input that was tidied up or ignored |
 
 ---
 

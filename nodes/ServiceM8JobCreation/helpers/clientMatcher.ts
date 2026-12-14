@@ -123,6 +123,7 @@ export function findNextAvailableName(
 	existingClients: ServiceM8Client[],
 ): string {
 	const normalizedBase = normalizeForMatching(baseName);
+	if (!normalizedBase) return baseName;
 
 	// Find all clients with matching base name or numbered variants
 	let highestSuffix = 0;
@@ -166,6 +167,13 @@ export function findBestMatchingClient(
 	clients: ServiceM8Client[],
 ): ClientMatchResult {
 	const normalizedSearch = normalizeForMatching(searchName);
+	if (!normalizedSearch) {
+		return {
+			client: null,
+			matchType: { name: 'none', address: 'none' },
+			reason: 'Client name has no letters or digits to match on',
+		};
+	}
 
 	for (const client of clients) {
 		const normalizedClientName = normalizeForMatching(client.name);

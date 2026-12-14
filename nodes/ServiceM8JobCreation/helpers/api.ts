@@ -1,5 +1,11 @@
 /**
  * ServiceM8 API Helper Functions
+ *
+ * Every create call in this node sends a client-generated `uuid`. ServiceM8
+ * treats a POST with an existing uuid as an update, so repeating a create
+ * (n8n Retry on Fail, a network retry, a re-run with the same Idempotency Key)
+ * updates the record instead of creating a duplicate. That is what makes the
+ * automatic retries below safe.
  */
 
 import type {
@@ -7,10 +13,20 @@ import type {
 	ILoadOptionsFunctions,
 	IHttpRequestMethods,
 	IHttpRequestOptions,
+	JsonObject,
 } from 'n8n-workflow';
-import { NodeApiError } from 'n8n-workflow';
+import { NodeApiError, sleep } from 'n8n-workflow';
 
 const BASE_URL = 'https://api.servicem8.com';
+
+/**
+ * How a request may be retried automatically on a transient failure.
+ * - safe: GETs and uuid-carrying POSTs. Retried on 429, 5xx and network errors.
+ * - rejectedOnly: requests with side effects that cannot be repeated (email, SMS).
+ *   Retried only on 429, where ServiceM8 refused the request before doing anything.
+ * - none: never retried here.
+ */
+export type RetryPolicy = 'safe' | 'rejectedOnly' | 'none';
 
 export interface ServiceM8RequestOptions {
 	method?: IHttpRequestMethods;
@@ -18,16 +34,118 @@ export interface ServiceM8RequestOptions {
 	body?: Record<string, unknown>;
 	query?: Record<string, string>;
 	returnFullResponse?: boolean;
+	retry?: RetryPolicy;
+	/** Item index, so errors point at the right item in the n8n UI. */
+	itemIndex?: number;
+}
+
+const MAX_ATTEMPTS = 4;
+const RETRYABLE_NETWORK_CODES = new Set([
+	'ECONNRESET',
+	'ETIMEDOUT',
+	'ECONNABORTED',
+	'ECONNREFUSED',
+	'EPIPE',
+	'EAI_AGAIN',
+	'ENETUNREACH',
+	'ERR_SOCKET_CONNECTION_TIMEOUT',
+]);
+
+interface ParsedHttpError {
+	status: number | null;
+	apiMessage: string;
+	networkCode: string | null;
+	retryAfterMs: number | null;
 }
 
 /**
- * Make an authenticated request to the ServiceM8 API
+ * Pull the status, ServiceM8's own error message and any Retry-After out of
+ * whatever n8n threw. n8n wraps the axios error in a NodeApiError, so the
+ * response sits on `cause.response`.
+ */
+export function parseHttpError(error: unknown): ParsedHttpError {
+	const e = error as Record<string, any>;
+	const candidates = [e, e?.cause, e?.cause?.cause].filter(Boolean);
+
+	let status: number | null = null;
+	let apiMessage = '';
+	let networkCode: string | null = null;
+	let retryAfterMs: number | null = null;
+
+	for (const c of candidates) {
+		const response = c.response;
+		if (status === null) {
+			const s = Number(response?.status ?? response?.statusCode ?? c.httpCode ?? c.statusCode);
+			if (Number.isFinite(s) && s > 0) status = s;
+		}
+		if (!apiMessage) {
+			const data = response?.data ?? response?.body;
+			const parsed = typeof data === 'string' ? safeJson(data) : data;
+			if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string') {
+				apiMessage = parsed.message;
+			} else if (typeof data === 'string' && data.trim() && data.length < 500) {
+				apiMessage = data.trim();
+			}
+		}
+		if (!networkCode && typeof c.code === 'string' && RETRYABLE_NETWORK_CODES.has(c.code)) {
+			networkCode = c.code;
+		}
+		if (retryAfterMs === null) {
+			const ra = response?.headers?.['retry-after'];
+			if (ra !== undefined) {
+				const secs = Number(ra);
+				if (Number.isFinite(secs)) retryAfterMs = secs * 1000;
+			}
+		}
+	}
+
+	return { status, apiMessage, networkCode, retryAfterMs };
+}
+
+function safeJson(text: string): any {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return null;
+	}
+}
+
+function isRetryable(parsed: ParsedHttpError, policy: RetryPolicy): boolean {
+	if (policy === 'none') return false;
+	if (parsed.status === 429) return true;
+	if (policy === 'rejectedOnly') return false;
+	if (parsed.networkCode) return true;
+	return parsed.status !== null && parsed.status >= 500 && parsed.status !== 501;
+}
+
+function hintForStatus(status: number | null): string {
+	switch (status) {
+		case 400:
+			return 'ServiceM8 rejected the data sent. Check the field named in the message.';
+		case 401:
+			return 'The API key was rejected. Check the ServiceM8 credential (Settings > API Keys in ServiceM8).';
+		case 403:
+			return 'The API key does not have permission for this action. Check the key\'s access in ServiceM8.';
+		case 404:
+			return 'The record does not exist, or was deleted in ServiceM8.';
+		case 429:
+			return 'ServiceM8 rate limit reached and retries ran out. Slow the workflow down or process fewer items at once.';
+		default:
+			return status !== null && status >= 500
+				? 'ServiceM8 had a server problem and retries ran out. Try again shortly.'
+				: '';
+	}
+}
+
+/**
+ * Make an authenticated request to the ServiceM8 API, retrying transient failures.
  */
 export async function serviceM8Request(
 	context: IExecuteFunctions | ILoadOptionsFunctions,
 	options: ServiceM8RequestOptions,
 ): Promise<unknown> {
-	const { method = 'GET', endpoint, body, query, returnFullResponse = false } = options;
+	const { method = 'GET', endpoint, body, query, returnFullResponse = false, itemIndex } = options;
+	const policy: RetryPolicy = options.retry ?? (method === 'GET' ? 'safe' : 'none');
 
 	const requestOptions: IHttpRequestOptions = {
 		method,
@@ -39,37 +157,66 @@ export async function serviceM8Request(
 		json: true,
 		returnFullResponse,
 	};
+	if (body) requestOptions.body = body;
+	if (query) requestOptions.qs = query;
 
-	if (body) {
-		requestOptions.body = body;
-	}
-
-	if (query) {
-		requestOptions.qs = query;
-	}
-
-	try {
-		const response = await context.helpers.httpRequestWithAuthentication.call(
-			context,
-			'serviceM8Api',
-			requestOptions,
-		);
-		return response;
-	} catch (error) {
-		// Extract the actual ServiceM8 error message from the response
-		const err = error as Error & { cause?: { message?: string }; response?: { body?: { message?: string } } };
-		let errorMessage = err.message;
-
-		// Try to get the actual API error message
-		if (err.cause?.message) {
-			errorMessage = err.cause.message;
-		} else if (err.response?.body?.message) {
-			errorMessage = err.response.body.message;
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await context.helpers.httpRequestWithAuthentication.call(
+				context,
+				'serviceM8Api',
+				requestOptions,
+			);
+		} catch (error) {
+			const parsed = parseHttpError(error);
+			if (attempt < MAX_ATTEMPTS && isRetryable(parsed, policy)) {
+				const backoff = Math.min(1000 * 2 ** (attempt - 1), 8000);
+				await sleep(Math.min(parsed.retryAfterMs ?? backoff, 30000));
+				continue;
+			}
+			throw toServiceM8Error(context, error, parsed, method, endpoint, itemIndex);
 		}
+	}
+}
 
-		throw new NodeApiError(context.getNode(), { message: errorMessage }, {
-			message: `ServiceM8 API error on ${endpoint}: ${errorMessage}`,
-		});
+export function toServiceM8Error(
+	context: IExecuteFunctions | ILoadOptionsFunctions,
+	error: unknown,
+	parsed: ParsedHttpError,
+	method: string,
+	endpoint: string,
+	itemIndex?: number,
+): NodeApiError {
+	const detail =
+		parsed.apiMessage ||
+		(parsed.networkCode ? `network error ${parsed.networkCode}` : (error as Error)?.message) ||
+		'unknown error';
+	const statusText = parsed.status !== null ? ` (HTTP ${parsed.status})` : '';
+	const hint = hintForStatus(parsed.status);
+	return new NodeApiError(context.getNode(), (error ?? {}) as JsonObject, {
+		message: `ServiceM8 ${method} ${endpoint.split('?')[0]} failed${statusText}: ${detail}`,
+		description: hint || undefined,
+		httpCode: parsed.status !== null ? String(parsed.status) : undefined,
+		itemIndex,
+	});
+}
+
+/**
+ * GET a single record by uuid, returning null when it does not exist.
+ */
+export async function getRecordOrNull<T = Record<string, unknown>>(
+	context: IExecuteFunctions,
+	objectName: string,
+	uuid: string,
+): Promise<T | null> {
+	try {
+		return (await serviceM8Request(context, {
+			method: 'GET',
+			endpoint: `/api_1.0/${objectName}/${uuid}.json`,
+		})) as T;
+	} catch (error) {
+		if ((error as NodeApiError).httpCode === '404') return null;
+		throw error;
 	}
 }
 
@@ -80,19 +227,14 @@ export function extractUuidFromResponse(response: unknown): string | null {
 	if (!response || typeof response !== 'object') {
 		return null;
 	}
-
-	// Full response with headers
 	const fullResponse = response as { headers?: Record<string, string>; body?: unknown };
 	if (fullResponse.headers?.['x-record-uuid']) {
 		return fullResponse.headers['x-record-uuid'];
 	}
-
-	// Direct response with uuid field
 	const directResponse = response as { uuid?: string };
 	if (directResponse.uuid) {
 		return directResponse.uuid;
 	}
-
 	return null;
 }
 
@@ -135,10 +277,33 @@ export function parseArrayResponse<T>(response: unknown): T[] {
 }
 
 /**
+ * Create (or, if `uuid` already exists, update) a record with a known uuid.
+ * Safe to repeat, so it is retried on transient errors.
+ */
+export async function upsertRecord(
+	context: IExecuteFunctions,
+	objectName: string,
+	uuid: string,
+	body: Record<string, unknown>,
+	itemIndex?: number,
+): Promise<string> {
+	const response = await serviceM8Request(context, {
+		method: 'POST',
+		endpoint: `/api_1.0/${objectName}.json`,
+		body: { ...body, uuid },
+		returnFullResponse: true,
+		retry: 'safe',
+		itemIndex,
+	});
+	return extractUuidFromResponse(response) ?? uuid;
+}
+
+/**
  * Create a company (client) in ServiceM8
  */
 export async function createClient(
 	context: IExecuteFunctions,
+	uuid: string,
 	data: {
 		name: string;
 		is_individual: number;
@@ -149,15 +314,13 @@ export async function createClient(
 		address_postcode?: string;
 		address_country?: string;
 	},
+	itemIndex?: number,
 ): Promise<string> {
-	// Build body with only non-empty values and is_individual as string per API docs
 	const body: Record<string, unknown> = {
 		name: data.name,
 		is_individual: String(data.is_individual),
 		active: 1,
 	};
-
-	// Only include address fields if they have values
 	if (data.address) body.address = data.address;
 	if (data.address_street) body.address_street = data.address_street;
 	if (data.address_city) body.address_city = data.address_city;
@@ -165,18 +328,7 @@ export async function createClient(
 	if (data.address_postcode) body.address_postcode = data.address_postcode;
 	if (data.address_country) body.address_country = data.address_country;
 
-	const response = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/company.json',
-		body,
-		returnFullResponse: true,
-	});
-
-	const uuid = extractUuidFromResponse(response);
-	if (!uuid) {
-		throw new Error('Failed to get UUID from client creation response');
-	}
-	return uuid;
+	return upsertRecord(context, 'company', uuid, body, itemIndex);
 }
 
 /**
@@ -184,6 +336,7 @@ export async function createClient(
  */
 export async function createCompanyContact(
 	context: IExecuteFunctions,
+	uuid: string,
 	data: {
 		company_uuid: string;
 		first: string;
@@ -193,54 +346,44 @@ export async function createCompanyContact(
 		mobile?: string;
 		type?: string;
 	},
+	itemIndex?: number,
 ): Promise<string> {
-	const response = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/companycontact.json',
-		body: {
-			...data,
-			active: 1,
-			type: data.type || 'BILLING',
-		},
-		returnFullResponse: true,
-	});
-
-	const uuid = extractUuidFromResponse(response);
-	if (!uuid) {
-		throw new Error('Failed to get UUID from contact creation response');
-	}
-	return uuid;
+	return upsertRecord(
+		context,
+		'companycontact',
+		uuid,
+		{ ...stripEmpty(data), active: 1, type: data.type || 'BILLING' },
+		itemIndex,
+	);
 }
 
 /**
- * Create a job in ServiceM8
+ * Create a job in ServiceM8. Category, queue and badges are set in the same
+ * call so the job is never left half-configured.
  */
 export async function createJob(
 	context: IExecuteFunctions,
+	uuid: string,
 	data: {
 		company_uuid: string;
 		status: string;
 		job_address?: string;
 		billing_address?: string;
 		job_description?: string;
+		category_uuid?: string;
+		queue_uuid?: string;
+		badges?: string;
 	},
-): Promise<{ uuid: string; jobNumber?: string }> {
-	const response = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/job.json',
-		body: {
-			...data,
-			active: 1,
-		},
-		returnFullResponse: true,
-	});
-
-	const uuid = extractUuidFromResponse(response);
-	if (!uuid) {
-		throw new Error('Failed to get UUID from job creation response');
-	}
-
-	return { uuid };
+	itemIndex?: number,
+): Promise<{ uuid: string }> {
+	const jobUuid = await upsertRecord(
+		context,
+		'job',
+		uuid,
+		{ ...stripEmpty(data), active: 1 },
+		itemIndex,
+	);
+	return { uuid: jobUuid };
 }
 
 /**
@@ -248,6 +391,7 @@ export async function createJob(
  */
 export async function createJobContact(
 	context: IExecuteFunctions,
+	uuid: string,
 	data: {
 		job_uuid: string;
 		first: string;
@@ -255,77 +399,46 @@ export async function createJobContact(
 		email?: string;
 		phone?: string;
 		mobile?: string;
-		is_primary_contact?: boolean;
 	},
+	itemIndex?: number,
 ): Promise<string> {
-	const response = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/jobcontact.json',
-		body: {
-			...data,
-			active: 1,
-			type: 'JOB',
-			is_primary_contact: data.is_primary_contact ?? true,
-		},
-		returnFullResponse: true,
-	});
+	return upsertRecord(
+		context,
+		'jobcontact',
+		uuid,
+		{ ...stripEmpty(data), active: 1, type: 'JOB' },
+		itemIndex,
+	);
+}
 
-	const uuid = extractUuidFromResponse(response);
-	if (!uuid) {
-		throw new Error('Failed to get UUID from job contact creation response');
+function stripEmpty<T extends Record<string, unknown>>(data: T): Partial<T> {
+	const out: Partial<T> = {};
+	for (const [k, v] of Object.entries(data)) {
+		if (v === undefined || v === null || v === '') continue;
+		(out as Record<string, unknown>)[k] = v;
 	}
-	return uuid;
+	// Names may legitimately be empty strings; keep them so ServiceM8 gets the field.
+	for (const k of ['first', 'last']) {
+		if (k in data && !(k in out)) (out as Record<string, unknown>)[k] = '';
+	}
+	return out;
 }
 
 /**
- * Update a job (for category assignment)
+ * Update a job. Updates are idempotent, so they are retried.
  */
 export async function updateJob(
 	context: IExecuteFunctions,
 	jobUuid: string,
 	data: Record<string, unknown>,
+	itemIndex?: number,
 ): Promise<void> {
 	await serviceM8Request(context, {
 		method: 'POST',
 		endpoint: `/api_1.0/job/${jobUuid}.json`,
 		body: data,
-	});
-}
-
-/**
- * Assign badges to a job by updating the job's badges field
- * The badges field is a JSON array string of badge UUIDs
- */
-export async function assignBadgesToJob(
-	context: IExecuteFunctions,
-	jobUuid: string,
-	badgeUuids: string[],
-): Promise<void> {
-	// ServiceM8 stores badges as a JSON array string in the job record
-	const badgesJson = JSON.stringify(badgeUuids);
-	await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: `/api_1.0/job/${jobUuid}.json`,
-		body: {
-			badges: badgesJson,
-		},
-	});
-}
-
-/**
- * Assign a job to a queue by updating the job's queue_uuid field
- */
-export async function assignJobToQueue(
-	context: IExecuteFunctions,
-	jobUuid: string,
-	queueUuid: string,
-): Promise<void> {
-	await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: `/api_1.0/job/${jobUuid}.json`,
-		body: {
-			queue_uuid: queueUuid,
-		},
+		retry: 'safe',
+		itemIndex,
 	});
 }
 
@@ -338,18 +451,14 @@ export async function sendSms(
 	message: string,
 	jobUuid?: string,
 ): Promise<void> {
-	const body: Record<string, string> = {
-		to,
-		message,
-	};
-	if (jobUuid) {
-		body.regardingJobUUID = jobUuid;
-	}
+	const body: Record<string, string> = { to, message };
+	if (jobUuid) body.regardingJobUUID = jobUuid;
 
 	await serviceM8Request(context, {
 		method: 'POST',
 		endpoint: '/platform_service_sms',
 		body,
+		retry: 'rejectedOnly',
 	});
 }
 
@@ -369,7 +478,6 @@ export interface SendEmailOptions {
 
 /**
  * Send email notification via ServiceM8
- * Supports both HTML and plain text format, plus attachments
  */
 export async function sendEmail(
 	context: IExecuteFunctions,
@@ -379,19 +487,12 @@ export async function sendEmail(
 		to: options.to,
 		subject: options.subject,
 	};
-
-	// Use either HTML or text body
 	if (options.htmlBody) {
 		body.htmlBody = options.htmlBody;
 	} else if (options.textBody) {
 		body.textBody = options.textBody;
 	}
-
-	if (options.jobUuid) {
-		body.regardingJobUUID = options.jobUuid;
-	}
-
-	// Add attachments if provided (API expects 'attachments' field)
+	if (options.jobUuid) body.regardingJobUUID = options.jobUuid;
 	if (options.attachmentUuids && options.attachmentUuids.length > 0) {
 		body.attachments = options.attachmentUuids;
 	}
@@ -400,73 +501,8 @@ export async function sendEmail(
 		method: 'POST',
 		endpoint: '/platform_service_email',
 		body,
+		retry: 'rejectedOnly',
 	});
-}
-
-/**
- * Legacy sendEmail function for backward compatibility
- * @deprecated Use sendEmail with options object instead
- */
-export async function sendEmailLegacy(
-	context: IExecuteFunctions,
-	to: string,
-	subject: string,
-	htmlBody: string,
-	jobUuid?: string,
-): Promise<void> {
-	await sendEmail(context, {
-		to,
-		subject,
-		htmlBody,
-		jobUuid,
-	});
-}
-
-/**
- * Upload binary data as a job attachment and return the UUID
- * This can be used to attach files to emails
- */
-export async function uploadBinaryAsAttachment(
-	context: IExecuteFunctions,
-	itemIndex: number,
-	jobUuid: string,
-	binaryPropertyName: string,
-): Promise<EmailAttachment | null> {
-	try {
-		const binaryData = context.helpers.assertBinaryData(itemIndex, binaryPropertyName);
-		const buffer = await context.helpers.getBinaryDataBuffer(itemIndex, binaryPropertyName);
-		const fileName = binaryData.fileName || 'attachment';
-		const mimeType = binaryData.mimeType || 'application/octet-stream';
-
-		// Determine file extension
-		const extension = fileName.includes('.') ? '.' + fileName.split('.').pop() : '';
-
-		// Step 1: Create attachment metadata
-		const metadataResponse = await serviceM8Request(context, {
-			method: 'POST',
-			endpoint: '/api_1.0/Attachment.json',
-			body: {
-				related_object: 'job',
-				related_object_uuid: jobUuid,
-				attachment_name: fileName,
-				file_type: extension,
-				active: 1,
-			},
-			returnFullResponse: true,
-		});
-
-		const attachmentUuid = extractUuidFromResponse(metadataResponse);
-		if (!attachmentUuid) {
-			return null;
-		}
-
-		// Step 2: Upload binary content
-		await uploadAttachmentBinary(context, attachmentUuid, buffer, fileName, mimeType);
-
-		return { uuid: attachmentUuid, fileName };
-	} catch {
-		return null;
-	}
 }
 
 /**
@@ -479,6 +515,7 @@ export async function deleteJobContact(
 	await serviceM8Request(context, {
 		method: 'DELETE',
 		endpoint: `/api_1.0/jobcontact/${contactUuid}.json`,
+		retry: 'safe',
 	});
 }
 
@@ -497,68 +534,25 @@ export async function getJob(
 }
 
 /**
- * Create a job note
- * Uses /api_1.0/note.json with related_object and related_object_uuid
+ * Create (or update) a job note with a known uuid.
  */
 export async function createJobNote(
 	context: IExecuteFunctions,
+	uuid: string,
 	jobUuid: string,
 	note: string,
 ): Promise<string> {
-	const response = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/note.json',
-		body: {
-			related_object: 'job',
-			related_object_uuid: jobUuid,
-			note,
-		},
-		returnFullResponse: true,
+	return upsertRecord(context, 'note', uuid, {
+		related_object: 'job',
+		related_object_uuid: jobUuid,
+		note,
+		active: 1,
 	});
-
-	const uuid = extractUuidFromResponse(response);
-	if (!uuid) {
-		throw new Error('Failed to get UUID from job note creation response');
-	}
-	return uuid;
 }
 
 /**
- * Find badge UUID by name (case-insensitive)
- */
-export function findBadgeByName(
-	badges: Array<{ uuid: string; name: string }>,
-	searchName: string,
-): { uuid: string; name: string } | null {
-	const normalized = searchName.trim().toLowerCase();
-	return badges.find((b) => b.name.trim().toLowerCase() === normalized) || null;
-}
-
-/**
- * Find category UUID by name (case-insensitive)
- */
-export function findCategoryByName(
-	categories: Array<{ uuid: string; name: string }>,
-	searchName: string,
-): { uuid: string; name: string } | null {
-	const normalized = searchName.trim().toLowerCase();
-	return categories.find((c) => c.name.trim().toLowerCase() === normalized) || null;
-}
-
-/**
- * Find queue UUID by name (case-insensitive)
- */
-export function findQueueByName(
-	queues: Array<{ uuid: string; name: string }>,
-	searchName: string,
-): { uuid: string; name: string } | null {
-	const normalized = searchName.trim().toLowerCase();
-	return queues.find((q) => q.name.trim().toLowerCase() === normalized) || null;
-}
-
-/**
- * Upload binary content to an attachment
- * Uses multipart/form-data format
+ * Upload binary content to an attachment record (multipart/form-data).
+ * Re-uploading to the same attachment uuid replaces the file, so this is retried.
  */
 export async function uploadAttachmentBinary(
 	context: IExecuteFunctions,
@@ -567,41 +561,34 @@ export async function uploadAttachmentBinary(
 	fileName: string,
 	mimeType: string,
 ): Promise<void> {
-	// Create form data boundary
 	const boundary = '----n8nFormBoundary' + Date.now().toString(16);
+	const safeName = fileName.replace(/"/g, "'").replace(/[\r\n]/g, ' ');
+	const formBody = Buffer.concat([
+		Buffer.from(`--${boundary}\r\n`),
+		Buffer.from(`Content-Disposition: form-data; name="file"; filename="${safeName}"\r\n`),
+		Buffer.from(`Content-Type: ${mimeType}\r\n\r\n`),
+		buffer,
+		Buffer.from('\r\n'),
+		Buffer.from(`--${boundary}--\r\n`),
+	]);
 
-	// Build multipart form data manually
-	const formParts: Buffer[] = [];
-
-	// File field
-	formParts.push(Buffer.from(`--${boundary}\r\n`));
-	formParts.push(Buffer.from(`Content-Disposition: form-data; name="file"; filename="${fileName}"\r\n`));
-	formParts.push(Buffer.from(`Content-Type: ${mimeType}\r\n\r\n`));
-	formParts.push(buffer);
-	formParts.push(Buffer.from('\r\n'));
-
-	// End boundary
-	formParts.push(Buffer.from(`--${boundary}--\r\n`));
-
-	const formBody = Buffer.concat(formParts);
-
-	try {
-		await context.helpers.httpRequestWithAuthentication.call(
-			context,
-			'serviceM8Api',
-			{
+	const endpoint = `/api_1.0/Attachment/${attachmentUuid}.file`;
+	for (let attempt = 1; ; attempt++) {
+		try {
+			await context.helpers.httpRequestWithAuthentication.call(context, 'serviceM8Api', {
 				method: 'POST',
-				url: `${BASE_URL}/api_1.0/Attachment/${attachmentUuid}.file`,
-				headers: {
-					'Content-Type': `multipart/form-data; boundary=${boundary}`,
-				},
+				url: `${BASE_URL}${endpoint}`,
+				headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
 				body: formBody,
-			},
-		);
-	} catch (error) {
-		const err = error as Error;
-		throw new NodeApiError(context.getNode(), { message: err.message }, {
-			message: `Failed to upload attachment binary: ${fileName}`,
-		});
+			});
+			return;
+		} catch (error) {
+			const parsed = parseHttpError(error);
+			if (attempt < MAX_ATTEMPTS && isRetryable(parsed, 'safe')) {
+				await sleep(Math.min(parsed.retryAfterMs ?? 1000 * 2 ** (attempt - 1), 30000));
+				continue;
+			}
+			throw toServiceM8Error(context, error, parsed, 'POST', endpoint);
+		}
 	}
 }

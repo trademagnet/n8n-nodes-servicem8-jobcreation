@@ -1,105 +1,57 @@
 /**
  * Job Update Orchestrator
- * Coordinates all operations for updating an existing ServiceM8 job
+ * Coordinates all operations for updating an existing ServiceM8 job.
+ *
+ * Field updates are idempotent and notes/attachments use uuids derived from
+ * the request, so a retried or repeated update does not add duplicate notes.
  */
 
 import type { IExecuteFunctions } from 'n8n-workflow';
+import { NodeOperationError } from 'n8n-workflow';
 import type { ServiceM8Job, JobUpdateResult, CreatedRecordsUpdate } from '../../types';
 import { createEmptyCreatedRecordsUpdate } from '../../types';
-import { serviceM8Request, parseArrayResponse, escapeOData, extractUuidFromResponse } from '../../helpers/api';
-import { assignBadges } from '../shared/badgesAssign';
+import {
+	serviceM8Request,
+	parseArrayResponse,
+	escapeOData,
+	getRecordOrNull,
+	updateJob,
+	upsertRecord,
+} from '../../helpers/api';
+import { getIdempotencyScope, type DuplicateProtection } from '../../helpers/idempotency';
+import { isUuid } from '../../helpers/references';
+import { resolveJobReferences, parseJobBadges, verifyJobReferences } from '../shared/jobReferences';
 import { uploadAttachments, type AttachmentMode } from '../shared/attachmentsUpload';
+import { normalizeJobStatus, truncateUtf8, MAX_DESCRIPTION_BYTES } from '../create/inputProcessor';
 
-/**
- * Look up a job by its generated job ID (job number)
- */
-async function lookupJobByNumber(
-	context: IExecuteFunctions,
-	jobNumber: string,
-): Promise<ServiceM8Job | null> {
-	const filter = `active eq 1 and generated_job_id eq '${escapeOData(jobNumber)}'`;
+type JobRecord = ServiceM8Job & { badges?: string };
+
+async function lookupJobByNumber(context: IExecuteFunctions, jobNumber: string): Promise<JobRecord | null> {
 	const response = await serviceM8Request(context, {
 		method: 'GET',
 		endpoint: '/api_1.0/job.json',
-		query: { $filter: filter },
+		query: { $filter: `active eq 1 and generated_job_id eq '${escapeOData(jobNumber)}'` },
 	});
-
-	const jobs = parseArrayResponse<ServiceM8Job>(response);
-	return jobs.length > 0 ? jobs[0] : null;
+	const jobs = parseArrayResponse<JobRecord>(response);
+	return jobs[0] ?? null;
 }
 
 /**
- * Get job details by UUID
+ * Find the job from a uuid, "1234", "#1234" or "J1234"-style reference.
  */
-async function getJobByUuid(
-	context: IExecuteFunctions,
-	jobUuid: string,
-): Promise<ServiceM8Job | null> {
-	try {
-		const response = await serviceM8Request(context, {
-			method: 'GET',
-			endpoint: `/api_1.0/job/${jobUuid}.json`,
-		});
-		return response as ServiceM8Job;
-	} catch {
-		return null;
+async function findJob(context: IExecuteFunctions, reference: string): Promise<JobRecord | null> {
+	const ref = reference.trim().replace(/^#/, '');
+	if (!ref) return null;
+	if (isUuid(ref)) {
+		const job = await getRecordOrNull<JobRecord>(context, 'job', ref);
+		return job && Number(job.active) === 1 ? job : null;
 	}
+	const exact = await lookupJobByNumber(context, ref);
+	if (exact) return exact;
+	const digits = ref.replace(/^[A-Za-z]+-?/, '');
+	return digits && digits !== ref ? lookupJobByNumber(context, digits) : null;
 }
 
-/**
- * Update job fields
- */
-async function updateJobFields(
-	context: IExecuteFunctions,
-	jobUuid: string,
-	fields: Record<string, unknown>,
-): Promise<string[]> {
-	const updatedFields: string[] = [];
-
-	if (Object.keys(fields).length === 0) {
-		return updatedFields;
-	}
-
-	await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: `/api_1.0/job/${jobUuid}.json`,
-		body: fields,
-	});
-
-	return Object.keys(fields);
-}
-
-/**
- * Add a note to a job
- */
-async function addNoteToJob(
-	context: IExecuteFunctions,
-	jobUuid: string,
-	noteContent: string,
-): Promise<{ added: boolean; uuid: string }> {
-	if (!noteContent.trim()) {
-		return { added: false, uuid: '' };
-	}
-
-	const response = await serviceM8Request(context, {
-		method: 'POST',
-		endpoint: '/api_1.0/note.json',
-		body: {
-			related_object: 'job',
-			related_object_uuid: jobUuid,
-			note: noteContent,
-			active: 1,
-		},
-		returnFullResponse: true,
-	});
-
-	const uuid = extractUuidFromResponse(response) ?? '';
-	return { added: true, uuid };
-}
-
-/**
- * Build the system report note for job update
- */
 function buildUpdateReportNote(input: {
 	jobNumber: string;
 	fieldsUpdated: string[];
@@ -108,48 +60,26 @@ function buildUpdateReportNote(input: {
 	attachmentsUploaded: string[];
 	attachmentsFailed: string[];
 	noteAdded: boolean;
+	warnings: string[];
 }): string {
-	const reportLines: string[] = [];
-
-	reportLines.push('📝 JOB UPDATE REPORT');
-	reportLines.push('─'.repeat(30));
-	reportLines.push(`Job #${input.jobNumber}`);
-	reportLines.push('');
-
-	// Fields updated
-	if (input.fieldsUpdated.length > 0) {
-		reportLines.push(`✅ Fields updated: ${input.fieldsUpdated.join(', ')}`);
-	}
-
-	// Badges status
-	if (input.badgesAssigned.length > 0) {
-		reportLines.push(`✅ Badges added: ${input.badgesAssigned.join(', ')}`);
-	}
-	if (input.badgesMissing.length > 0) {
-		reportLines.push(`⚠️ Badges not found: ${input.badgesMissing.join(', ')}`);
-	}
-
-	// Attachments status
-	if (input.attachmentsUploaded.length > 0) {
-		reportLines.push(`✅ Attachments: ${input.attachmentsUploaded.join(', ')}`);
-	}
-	if (input.attachmentsFailed.length > 0) {
-		reportLines.push(`⚠️ Attachments failed: ${input.attachmentsFailed.join(', ')}`);
-	}
-
-	// Custom note status
-	if (input.noteAdded) {
-		reportLines.push('✅ Custom note added');
-	}
-
-	// Branding footer
-	reportLines.push('');
-	reportLines.push('─'.repeat(30));
-	reportLines.push('n8n ServiceM8 Smart Job Creator');
-	reportLines.push('Updated by Trade Magnet🧲');
-	reportLines.push('www.trademagnet.com.au');
-
-	return reportLines.join('\n');
+	const lines: string[] = [];
+	lines.push('📝 JOB UPDATE REPORT');
+	lines.push('─'.repeat(30));
+	lines.push(`Job #${input.jobNumber}`);
+	lines.push('');
+	if (input.fieldsUpdated.length > 0) lines.push(`✅ Fields updated: ${input.fieldsUpdated.join(', ')}`);
+	if (input.badgesAssigned.length > 0) lines.push(`✅ Badges added: ${input.badgesAssigned.join(', ')}`);
+	if (input.badgesMissing.length > 0) lines.push(`⚠️ Badges not found: ${input.badgesMissing.join(', ')}`);
+	if (input.attachmentsUploaded.length > 0) lines.push(`✅ Attachments: ${input.attachmentsUploaded.join(', ')}`);
+	if (input.attachmentsFailed.length > 0) lines.push(`⚠️ Attachments failed: ${input.attachmentsFailed.join(', ')}`);
+	if (input.noteAdded) lines.push('✅ Custom note added');
+	for (const w of input.warnings) lines.push(`⚠️ ${w}`);
+	lines.push('');
+	lines.push('─'.repeat(30));
+	lines.push('n8n ServiceM8 Smart Job Creator');
+	lines.push('Updated by Trade Magnet🧲');
+	lines.push('www.trademagnet.com.au');
+	return lines.join('\n');
 }
 
 /**
@@ -159,131 +89,200 @@ export async function executeJobUpdate(
 	context: IExecuteFunctions,
 	itemIndex: number,
 ): Promise<JobUpdateResult> {
-	// 1. Get the job UUID
-	const jobSelectionMode = context.getNodeParameter('jobSelectionMode', itemIndex, 'dropdown') as string;
-	let jobUuid: string;
-	let jobNumber: string;
+	const warnings: string[] = [];
+	const partialFailures: string[] = [];
+	const get = <T>(name: string, fallback: T): T => context.getNodeParameter(name, itemIndex, fallback) as T;
 
-	if (jobSelectionMode === 'dropdown') {
-		jobUuid = context.getNodeParameter('jobUuid', itemIndex, '') as string;
-		if (!jobUuid) {
-			throw new Error('No job selected. Please select a job from the dropdown.');
-		}
-		// Look up job to get job number
-		const job = await getJobByUuid(context, jobUuid);
-		if (!job) {
-			throw new Error(`Job with UUID ${jobUuid} not found`);
-		}
-		jobNumber = job.generated_job_id;
-	} else {
-		jobNumber = context.getNodeParameter('jobNumber', itemIndex, '') as string;
-		if (!jobNumber) {
-			throw new Error('No job number provided. Please enter a job number.');
-		}
-		// Look up job by number
-		const job = await lookupJobByNumber(context, jobNumber);
-		if (!job) {
-			throw new Error(`Job with number ${jobNumber} not found`);
-		}
-		jobUuid = job.uuid;
+	// 1. Find the job
+	const jobSelectionMode = get('jobSelectionMode', 'dropdown');
+	const reference = String(
+		jobSelectionMode === 'dropdown' ? get<unknown>('jobUuid', '') : get<unknown>('jobNumber', ''),
+	).trim();
+	if (!reference) {
+		throw new NodeOperationError(context.getNode(), 'No job given to update', {
+			itemIndex,
+			description:
+				jobSelectionMode === 'dropdown'
+					? 'Select a job from the dropdown.'
+					: 'Enter a job number (e.g. 1234 or #1234) or a job uuid.',
+		});
 	}
+	const job = await findJob(context, reference);
+	if (!job) {
+		throw new NodeOperationError(context.getNode(), `Job "${reference}" not found in ServiceM8`, {
+			itemIndex,
+			description: 'Check the job number or uuid. Deleted jobs cannot be updated.',
+		});
+	}
+	const jobUuid = job.uuid;
+	const jobNumber = String(job.generated_job_id ?? '');
 
-	// 2. Update job fields if provided
-	const updateFields = context.getNodeParameter('updateFields', itemIndex, {}) as Record<string, unknown>;
-	const fieldsUpdated = await updateJobFields(context, jobUuid, updateFields);
+	// 2. Gather the requested changes
+	const rawFields = get<Record<string, unknown>>('updateFields', {});
+	const fields: Record<string, unknown> = {};
 
-	// 3. Add badges if enabled
-	let badgesAssigned: string[] = [];
-	let badgesMissing: string[] = [];
-	const enableBadges = context.getNodeParameter('updateEnableBadges', itemIndex, false) as boolean;
-	if (enableBadges) {
-		const badgeUuids = context.getNodeParameter('updateBadges', itemIndex, []) as string[];
-		if (badgeUuids.length > 0) {
-			const badgesResult = await assignBadges(context, {
-				jobUuid,
-				enableBadges: true,
-				badgesDynamic: false,
-				badgeUuidsInput: badgeUuids,
-				badgeNamesInput: '',
+	if (rawFields.status !== undefined && String(rawFields.status).trim() !== '') {
+		const status = normalizeJobStatus(rawFields.status);
+		if (!status) {
+			throw new NodeOperationError(context.getNode(), `Job Status "${String(rawFields.status)}" is not a ServiceM8 status`, {
+				itemIndex,
+				description: 'Use one of: Quote, Work Order, Completed, Unsuccessful (any case). The job was not changed.',
 			});
-			badgesAssigned = badgesResult.badgesAssigned;
-			badgesMissing = badgesResult.badgesMissing;
+		}
+		fields.status = status;
+	}
+	if (typeof rawFields.job_description === 'string') {
+		const trimmed = truncateUtf8(rawFields.job_description, MAX_DESCRIPTION_BYTES);
+		if (trimmed !== rawFields.job_description) {
+			warnings.push(`Job Description trimmed to ServiceM8's ${MAX_DESCRIPTION_BYTES}-byte limit`);
+		}
+		fields.job_description = trimmed;
+	}
+	if (typeof rawFields.job_address === 'string') fields.job_address = rawFields.job_address;
+
+	const enableBadges = get('updateEnableBadges', false);
+	const refs = await resolveJobReferences(context, {
+		enableCategory: rawFields.category_uuid !== undefined,
+		categoryInput: rawFields.category_uuid,
+		enableQueue: rawFields.queue_uuid !== undefined,
+		queueInput: rawFields.queue_uuid,
+		enableBadges,
+		badgesInput: enableBadges ? get<unknown>('updateBadges', []) : [],
+	});
+	warnings.push(...refs.warnings);
+	if (refs.categoryUuid) fields.category_uuid = refs.categoryUuid;
+	if (refs.queueUuid) fields.queue_uuid = refs.queueUuid;
+
+	// Badges are added to the ones already on the job, not swapped for them.
+	const badgesAssigned: string[] = [];
+	if (refs.badges.length > 0) {
+		const current = parseJobBadges(job.badges);
+		const merged = [...current];
+		for (const b of refs.badges) {
+			if (!merged.includes(b.uuid)) merged.push(b.uuid);
+			badgesAssigned.push(b.name);
+		}
+		if (merged.length !== current.length) fields.badges = JSON.stringify(merged);
+	}
+
+	// 3. Apply all field changes in one call (safe to repeat).
+	const fieldsUpdated = Object.keys(fields);
+	if (fieldsUpdated.length > 0) {
+		await updateJob(context, jobUuid, fields, itemIndex);
+		if (refs.queueUuid || refs.categoryUuid || refs.badges.length > 0) {
+			try {
+				const saved = await getRecordOrNull<Record<string, unknown>>(context, 'job', jobUuid);
+				const before = refs.badges.map((b) => b.name);
+				verifyJobReferences(saved, refs, warnings);
+				badgesAssigned.splice(0, badgesAssigned.length, ...before.filter((n) => refs.badges.some((b) => b.name === n)));
+			} catch (error) {
+				partialFailures.push(`verifyJob: ${(error as Error).message}`);
+			}
 		}
 	}
 
-	// 4. Upload attachments if enabled
+	// Duplicate protection for the notes and attachments this update adds.
+	const additionalOptions = get<{
+		returnHeaders?: boolean;
+		duplicateProtection?: DuplicateProtection;
+		idempotencyKey?: string;
+	}>('updateAdditionalOptions', {});
+	const noteContent = get('updateEnableNote', false) ? String(get<unknown>('updateNoteContent', '') ?? '') : '';
+	const scope = getIdempotencyScope(
+		context,
+		itemIndex,
+		'update',
+		additionalOptions.duplicateProtection ?? (additionalOptions.idempotencyKey ? 'custom' : 'input'),
+		{ jobUuid, fields: rawFields, badges: enableBadges ? get<unknown>('updateBadges', []) : null, noteContent },
+		String(additionalOptions.idempotencyKey ?? ''),
+	);
+
+	// 4. Attachments (never throws)
 	let attachmentsUploaded: string[] = [];
 	let attachmentsFailed: string[] = [];
 	let attachmentUuids: string[] = [];
-	const enableAttachments = context.getNodeParameter('updateEnableAttachments', itemIndex, false) as boolean;
-	if (enableAttachments) {
-		const attachmentMode = context.getNodeParameter('updateAttachmentMode', itemIndex, 'allBinary') as AttachmentMode;
-		const attachmentUrlList = attachmentMode === 'urlList'
-			? (context.getNodeParameter('updateAttachmentUrlList', itemIndex, '') as string)
-			: '';
-
-		const attachmentsResult = await uploadAttachments(context, itemIndex, jobUuid, {
-			enableAttachments: true,
-			attachmentMode,
-			attachmentUrlList,
-			attachmentsInput: {},
-		});
-		attachmentsUploaded = attachmentsResult.attachmentsUploaded;
-		attachmentsFailed = attachmentsResult.attachmentsFailed;
-		attachmentUuids = attachmentsResult.attachmentUuids;
+	if (get('updateEnableAttachments', false)) {
+		const attachmentMode = get<AttachmentMode>('updateAttachmentMode', 'allBinary');
+		try {
+			const r = await uploadAttachments(
+				context,
+				itemIndex,
+				jobUuid,
+				{
+					enableAttachments: true,
+					attachmentMode,
+					attachmentUrlList: attachmentMode === 'urlList' ? get<unknown>('updateAttachmentUrlList', '') : '',
+					attachmentsInput: {},
+				},
+				(key) => scope.uuid(key),
+			);
+			attachmentsUploaded = r.attachmentsUploaded;
+			attachmentsFailed = r.attachmentsFailed;
+			attachmentUuids = r.attachmentUuids;
+			partialFailures.push(...r.attachmentsFailed.map((f) => `uploadAttachments: ${f}`));
+		} catch (error) {
+			partialFailures.push(`uploadAttachments: ${(error as Error).message}`);
+		}
 	}
 
-	// 5. Add custom note if enabled
+	// 5. Notes (never throw)
 	let noteAdded = false;
 	let customNoteUuid = '';
-	const enableNote = context.getNodeParameter('updateEnableNote', itemIndex, false) as boolean;
-	if (enableNote) {
-		const noteContent = context.getNodeParameter('updateNoteContent', itemIndex, '') as string;
-		const noteResult = await addNoteToJob(context, jobUuid, noteContent);
-		noteAdded = noteResult.added;
-		customNoteUuid = noteResult.uuid;
+	if (noteContent.trim()) {
+		try {
+			customNoteUuid = await upsertRecord(context, 'note', scope.uuid('note:custom'), {
+				related_object: 'job',
+				related_object_uuid: jobUuid,
+				note: noteContent,
+				active: 1,
+			});
+			noteAdded = true;
+		} catch (error) {
+			partialFailures.push(`addNote: ${(error as Error).message}`);
+		}
 	}
 
-	// 6. Create system report note
-	const systemReportContent = buildUpdateReportNote({
-		jobNumber,
-		fieldsUpdated,
-		badgesAssigned,
-		badgesMissing,
-		attachmentsUploaded,
-		attachmentsFailed,
-		noteAdded,
-	});
-	const systemNoteResult = await addNoteToJob(context, jobUuid, systemReportContent);
-	const systemNoteUuid = systemNoteResult.uuid;
+	let systemNoteUuid = '';
+	try {
+		systemNoteUuid = await upsertRecord(context, 'note', scope.uuid('note:system'), {
+			related_object: 'job',
+			related_object_uuid: jobUuid,
+			note: buildUpdateReportNote({
+				jobNumber,
+				fieldsUpdated,
+				badgesAssigned,
+				badgesMissing: refs.badgesMissing,
+				attachmentsUploaded,
+				attachmentsFailed,
+				noteAdded,
+				warnings,
+			}),
+			active: 1,
+		});
+	} catch (error) {
+		partialFailures.push(`systemNote: ${(error as Error).message}`);
+	}
 
-	// 7. Get additional options
-	const additionalOptions = context.getNodeParameter('updateAdditionalOptions', itemIndex, {}) as {
-		returnHeaders?: boolean;
-	};
-	const returnHeaders = additionalOptions.returnHeaders ?? false;
-
-	// Build createdRecords (only populated when returnHeaders is true)
 	let createdRecords: CreatedRecordsUpdate = createEmptyCreatedRecordsUpdate();
-	if (returnHeaders) {
-		createdRecords = {
-			systemNoteUuid,
-			customNoteUuid,
-			attachmentUuids,
-		};
+	if (additionalOptions.returnHeaders) {
+		createdRecords = { systemNoteUuid, customNoteUuid, attachmentUuids };
 	}
 
 	return {
 		success: true,
-		error: '',
+		error: null,
 		jobUuid,
 		jobNumber,
 		fieldsUpdated,
 		badgesAssigned,
-		badgesMissing,
+		badgesMissing: refs.badgesMissing,
 		attachmentsUploaded,
 		attachmentsFailed,
 		noteAdded,
 		createdRecords,
+		categoryName: refs.categoryName,
+		queueName: refs.queueName,
+		partialFailures,
+		warnings,
 	};
 }

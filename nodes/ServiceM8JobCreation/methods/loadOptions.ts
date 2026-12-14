@@ -55,7 +55,7 @@ export async function getQueues(
 
 	const queues = parseArrayResponse<ServiceM8Queue>(response);
 	return queues.map((queue) => ({
-		name: queue.name,
+		name: queue.name || `(unnamed queue ${queue.uuid.slice(0, 8)})`,
 		value: queue.uuid,
 	}));
 }
